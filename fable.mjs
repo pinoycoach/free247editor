@@ -6,25 +6,47 @@
 //       show the script's words at the moment they were said, and the hook comes from its first line.
 //   node fable.mjs rebuild <slug> [--quality ...]   after editing fable/video-projects/<slug>/edit.json
 //   node fable.mjs final <slug>                      standard-quality render to outbox/<slug>-final.mp4
-//   node fable.mjs stitch <folder> [--caption "..."] [--tag AI-generated] [--final]
+//   node fable.mjs stitch <folder> [--caption "..."] [--sub "2.7-4.04 line"] [--tag AI-generated] [--final]
 //       Finished clips joined in order with hard cuts, their own audio, one fixed caption; nothing re-timed.
-//   node fable.mjs watch [--every 5] [--once]        24/7: edit every new video that lands in inbox/
+//       --sub (repeatable) adds a small timed line under the caption; it is kept for later runs, --sub "" clears.
+//   node fable.mjs caption <video|slug> [--lines captions.txt] [--tag AI-generated] [--final]
+//       Written captions on a clip, each at its own time (emoji, title cards, accent words); nothing is
+//       transcribed or cut. The lines come from <video name>.captions.txt beside the video, or --lines.
+//   node fable.mjs watch [--every 5] [--once]       24/7: edit every new video that lands in inbox/
+//   node fable.mjs clips <long video|slug> [--count 6] [--min 20] [--max 75]   a live or a podcast: the stretches that stand on their own as shorts
+//   node fable.mjs clips <slug> --cut 1,3 [--edit]   cut those out into inbox/ (and edit each one)
+//   node fable.mjs beats <song or video>             the tempo and where the beats fall (for cutting and captioning to music)
+//   node fable.mjs post <slug|video.mp4> [--cover-at 12.5] [--title "Line one / line two"]   cover image and post sheet; made with every final
+//   node fable.mjs check <slug|video.mp4>            the draft check on its own: sound, black frames, text against the app buttons and the face
 //   node fable.mjs status
+//   node fable.mjs rules                             what each line of my-style.md and my-rules.md was read as, and which were not used
+//   node fable.mjs clean [slug] [--apply] [--days 3] [--all]  what finished or idle projects can give back; deletes only with --apply
+//   node fable.mjs review <slug|draft.mp4> [--dry-run]  opt-in: Gemini watches the draft, notes to outbox/<slug>-review.md
 //   --engine fast|browser   fast (default): FFmpeg + libass, seconds. browser: HyperFrames + Chrome, minutes.
 //
 // Every stage is local and free: FFmpeg for cuts, captions, and sound; Groq or faster-whisper for
-// words. Nothing is sent anywhere (HyperFrames telemetry and update checks are switched off).
+// words. `review` is the one exception: it uploads the draft to Google, only when you run it.
+// Otherwise nothing is sent anywhere (HyperFrames telemetry and update checks are switched off).
 // Style comes from my-style.md; rules from my-rules.md.
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { freemem, tmpdir, totalmem } from 'node:os';
 import { basename, dirname, extname, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { captionLayout, hasFastFonts, renderFast, reviewSheets } from './tools/fast-render.mjs';
+import { captionLayout, hasFastFonts, renderFast, reviewSheets, textBoxes } from './tools/fast-render.mjs';
+import { checkFindings, checkLines, parseDetect, verdict } from './tools/check.mjs';
 import { alignScript, hookFromScript } from './tools/script-align.mjs';
 import { isOutput, orderClips, parseBrief, stitchFrame, wrapCaption } from './tools/stitch.mjs';
+import { captionCenter, parseCaptionScript } from './tools/caption-script.mjs';
+import { planMotion } from './tools/motion.mjs';
+import { cleanTargets, mb, projectKind } from './tools/clean.mjs';
+import { coverCenter, postSheet, screenWords, sentences } from './tools/post.mjs';
+import { detectBeats, gridFromBpm, snapPieces, snapToBeat } from './tools/beats.mjs';
+import { parseStyle, ruleApplies, rulesReport } from './tools/style.mjs';
+import { clipName, findClips } from './tools/long.mjs';
+import { measureVoice, voiceChain } from './tools/voice.mjs';
 
 const FPS = 30;
 const root = dirname(fileURLToPath(import.meta.url));
@@ -47,6 +69,9 @@ const { values: opt, positionals } = parseArgs({
     every: { type: 'string', default: '5' }, once: { type: 'boolean' }, 'no-render': { type: 'boolean' },
     engine: { type: 'string', default: 'fast' },
     script: { type: 'string' }, tag: { type: 'string' }, caption: { type: 'string' }, final: { type: 'boolean' },
+    sub: { type: 'string', multiple: true }, lines: { type: 'string' },
+    apply: { type: 'boolean' }, count: { type: 'string' }, min: { type: 'string' }, max: { type: 'string' }, cut: { type: 'string' }, edit: { type: 'boolean' }, chunk: { type: 'string' }, 'no-check': { type: 'boolean' }, 'no-post': { type: 'boolean' }, 'cover-at': { type: 'string' }, title: { type: 'string' }, days: { type: 'string', default: '3' }, all: { type: 'boolean' },
+    'dry-run': { type: 'boolean' }, model: { type: 'string' },
   },
 });
 const [command, target] = positionals;
@@ -77,19 +102,48 @@ const sha = (s) => createHash('sha256').update(s).digest('hex');
 // if the folder is unreachable (drive not mounted) the local outbox still has everything.
 function mirror(file, style) {
   if (!style?.copyTo) return null;
+  if (resolve(dirname(file)) === resolve(style.copyTo)) return null; // already saved there
   try {
     mkdirSync(style.copyTo, { recursive: true });
     copyFileSync(file, join(style.copyTo, basename(file)));
     return join(style.copyTo, basename(file));
   } catch (e) { log(`copy to ${style.copyTo} failed: ${e.message.split('\n')[0]}`); return null; }
 }
+// "Save to: <folder>" in the rules makes that folder the outbox (a synced Drive folder, so nothing
+// is kept twice on a full laptop). Never fatal: if the folder is unreachable or full, the file lands
+// in the local outbox and the log says so. write(path) writes the file; returns where it went.
+function deliver(name, style, write) {
+  if (style?.saveTo) {
+    const p = join(style.saveTo, name);
+    try { mkdirSync(style.saveTo, { recursive: true }); write(p); return p; } catch (e) {
+      try { rmSync(p, { force: true }); } catch {}
+      log(`save to ${style.saveTo} failed (${e.message.split('\n')[0]}); kept in outbox/ instead`);
+    }
+  }
+  mkdirSync(outbox, { recursive: true });
+  const p = join(outbox, name);
+  write(p);
+  return p;
+}
+// Every folder an output may be in: the save-to folder first, then the local outbox.
+const outboxes = (style) => [...new Set([style?.saveTo, outbox].filter(Boolean).map((d) => resolve(d)))].filter((d) => existsSync(d));
 // Machines with 8 GB or less (soldered laptops are common) get the light path by default:
 // GPU encoder first, and a warning before each render naming what is eating the memory.
 const GB = 1024 ** 3;
 const lowMemoryMachine = () => totalmem() <= 8.5 * GB;
+// Disk, not memory, is what stops a render first on a full laptop. Say so before it happens.
+const diskFree = (dir = root) => { try { const s = statfsSync(dir); return s.bavail * s.bsize; } catch { return null; } };
+let diskWarned = false;
+function diskCheck() {
+  const free = diskFree();
+  if (free === null || free >= 1.5 * GB || diskWarned) return free;
+  diskWarned = true;
+  log(`disk: only ${mb(free)} free. A render can fail when this runs out. See what can go with: node fable.mjs clean`);
+  return free;
+}
 function memoryCheck() {
   const free = freemem() / GB;
-  if (free >= 1.5) return { free: Math.round(free * 10) / 10, hogs: [] };
+  if (free >= 1.5) { diskCheck(); return { free: Math.round(free * 10) / 10, hogs: [] }; }
   let hogs = [];
   try {
     if (win) {
@@ -100,6 +154,7 @@ function memoryCheck() {
       hogs = out.trim().split(/\n/).filter(Boolean).map((l) => { const [kb, ...c] = l.trim().split(/\s+/); return `${c.join(' ')} ${Math.round(kb / 1024)} MB`; });
     }
   } catch {}
+  diskCheck();
   log(`memory: ${(free * 1024).toFixed(0)} MB free. Taking the light path. Biggest: ${hogs.join(', ') || 'unknown'}. Close what you can for better quality.`);
   return { free: Math.round(free * 10) / 10, hogs };
 }
@@ -118,91 +173,14 @@ function cleanup(dir) {
 }
 
 // ---------- style: my-style.md and my-rules.md in plain words ----------
-// A rule line may start with a scope tag so a note from a Reel never fires on a long horizontal
-// tutorial: [9:16] [16:9] [<90s] [>90s]. Untagged lines apply everywhere.
-function ruleApplies(line, media) {
-  if (!media) return true;
-  const tags = [...line.matchAll(/\[(9:16|16:9|<(\d+)s|>(\d+)s)\]/g)];
-  for (const t of tags) {
-    if (t[1] === '9:16' && !media.vertical) return false;
-    if (t[1] === '16:9' && media.vertical) return false;
-    if (t[2] && !(media.duration < Number(t[2]))) return false;
-    if (t[3] && !(media.duration > Number(t[3]))) return false;
-  }
-  return true;
+// The reading itself is in tools/style.mjs: each line by its label, whole words only, and the
+// first choice word wins. `node fable.mjs rules` prints what every line was read as.
+function loadStyle(media = null) {
+  const files = ['my-style.md', 'my-rules.md'].filter((f) => existsSync(join(root, f))).map((f) => ({ name: f, text: readFileSync(join(root, f), 'utf8') }));
+  return parseStyle(files, media);
 }
 function readStyle(media = null) {
-  const style = {
-    format: 'vertical', captions: 'word', position: 'upper', color: '#ffffff', accent: '#facc15',
-    hook: true, pace: 'tight', graphics: 'some', grade: 'natural', sound: 'light', font: 'Montserrat', broll: 'none',
-  };
-  const apply = (text) => {
-    for (const raw of text.split(/\r?\n/)) {
-      const line = raw.toLowerCase();
-      if (!line.trim() || line.startsWith('#') || !ruleApplies(raw, media)) continue;
-      const never = /\b(never|no|none|wala|huwag|don't|do not)\b/.test(line);
-      if (/format|aspect|orientation/.test(line) || /\b(9:16|16:9)\b/.test(line)) {
-        if (/both/.test(line)) style.format = 'both';
-        else if (/horizontal|16:9|landscape|youtube/.test(line)) style.format = 'horizontal';
-        else if (/vertical|9:16|portrait|reel|tiktok|short/.test(line)) style.format = 'vertical';
-      }
-      if (/caption|subtitle/.test(line)) {
-        if (/none|no caption|walang caption/.test(line)) style.captions = 'none';
-        else if (/word by word|one word|isang salita|one big/.test(line)) style.captions = 'word';
-        else if (/pill/.test(line)) style.captions = 'pills';
-        else if (/full.sentence|sentence|subtitle/.test(line)) style.captions = 'subtitles';
-        else if (/bold|key ?word/.test(line)) style.captions = 'bold';
-        if (/upper|top|taas/.test(line)) style.position = 'upper';
-        else if (/middle|center|centre|gitna/.test(line)) style.position = 'middle';
-        else if (/lower|bottom|baba/.test(line)) style.position = 'lower';
-        const hex = line.match(/#[0-9a-f]{6}\b/g);
-        if (hex) { if (/highlight|accent|key/.test(line)) style.accent = hex[0]; else style.color = hex[0]; }
-        if (/bigger|larger|mas malaki/.test(line)) style.scale = (style.scale || 1) * 1.15;
-        if (/smaller|mas maliit/.test(line)) style.scale = (style.scale || 1) * 0.88;
-      }
-      if (/\bhook\b/.test(line)) style.hook = !never;
-      if (/\bpace\b|pacing|tempo|bilis/.test(line)) {
-        if (/natural|breath|relaxed|slow|keep (short )?pauses/.test(line)) style.pace = 'natural';
-        else if (/tight|fast|mabilis|cut every/.test(line)) style.pace = 'tight';
-      }
-      if (/graphic|motion card/.test(line)) {
-        if (/minimal|none|no graphics/.test(line)) style.graphics = 'minimal';
-        else if (/heavy|lots|maraming/.test(line)) style.graphics = 'heavy';
-        else if (/some/.test(line)) style.graphics = 'some';
-      }
-      if (/\bcolor\b|\bcolour\b|grade|look/.test(line) && !/caption/.test(line)) {
-        if (/black and white|b&w|monochrome/.test(line)) style.grade = 'bw';
-        else if (/orange.*teal|teal.*orange/.test(line)) style.grade = 'orange-teal';
-        else if (/\bwarm\b/.test(line)) style.grade = 'warm';
-        else if (/\bcool\b/.test(line)) style.grade = 'cool';
-        else if (/natural|as filmed/.test(line)) style.grade = 'natural';
-      }
-      if (/\bsound\b|audio|music|sfx|effects/.test(line)) {
-        if (/voice only|no sound effects|no sfx|walang/.test(line)) style.sound = 'voice';
-        else if (/music/.test(line) && !never) style.sound = 'music';
-        else if (/light|some|sound effects|sfx/.test(line)) style.sound = 'light';
-      }
-      if (/\bvoice:/.test(line)) style.voice = /natural|raw|untouched|as recorded/.test(line) ? 'natural' : 'level';
-      // "Copy to: G:\My Drive\Fable\outbox" mirrors every draft, final, and notes file to that folder.
-      if (/^\s*-?\s*(copy to|mirror( to)?|also save to):/i.test(raw)) { const m = raw.match(/:\s*(.+?)\s*(?:\(.*)?$/); if (m) style.copyTo = m[1].trim().replace(/^["']|["']$/g, ''); }
-      if (/retakes?:/.test(line)) style.retakes = /\bcut\b|remove|auto/.test(line) && !never ? 'cut' : 'suggest';
-      if (/stutters?:/.test(line)) style.stutters = /suggest|ask|keep/.test(line) || never ? 'suggest' : 'cut';
-      if (/privacy|stealth|offline|local only/.test(line)) style.privacy = /local|offline|stealth|only/.test(line) && !/\bno\b|off/.test(line) ? 'local' : 'normal';
-      if (/b-?roll|stock (footage|clips?)/.test(line)) {
-        if (never) style.broll = 'none';
-        else if (/lots|heavy|marami|many|every/.test(line)) style.broll = 'lots';
-        else style.broll = 'some';
-      }
-      if (/\bfont\b/.test(line)) {
-        const m = raw.match(/font[^:]*:\s*([A-Za-z][A-Za-z0-9 ]{2,30})/i);
-        if (m) style.font = m[1].trim();
-      }
-    }
-  };
-  for (const file of ['my-style.md', 'my-rules.md']) {
-    const p = join(root, file);
-    if (existsSync(p)) apply(readFileSync(p, 'utf8'));
-  }
+  const { style } = loadStyle(media);
   if (opt.format) style.format = opt.format;
   return style;
 }
@@ -555,7 +533,7 @@ function hookGate(plan, style, lay) {
   const capFont = style.captions === 'subtitles' ? L.sub : style.captions === 'word' ? L.word : L.group;
   const capTop = Math.round(L.capY - capFont * 0.7), capBottom = Math.round(L.capY + capFont * 0.7);
   checks.push({ check: `hook card below the top ${safeTop}px (platform UI)`, pass: hookTop === null || hookTop >= safeTop, value: hookTop === null ? 'no hook' : `top at ${hookTop}px` });
-  checks.push({ check: `captions inside ${safeTop}..${safeBottom}px and clear of the hook`, pass: capTop >= safeTop && capBottom <= safeBottom && (hookTop === null || capTop >= L.hookY + L.hookBlock / 2), value: `${capTop}..${capBottom}px` });
+  checks.push({ check: `captions inside ${safeTop}..${safeBottom}px and clear of the hook`, pass: capTop >= safeTop && capBottom <= safeBottom && (hookTop === null || L.hookShared || capTop >= L.hookY + L.hookBlock / 2), value: `${capTop}..${capBottom}px` });
   if (plan.face && lay.fit === 'cover') {
     // Measured: the face box from face.json, in pixels of this layout. Text must not enter it.
     const faceTop = Math.round(plan.face.face_top_p10 * lay.h), chin = Math.round(plan.face.chin_p90 * lay.h);
@@ -652,7 +630,12 @@ function layoutFor(format, src) {
   const fh = Math.round(1080 * src.height / src.width / 2) * 2;
   return { w: 1080, h: 1920, fit: 'band', foot: { x: 0, y: Math.round((1920 - fh) / 2 + 40), w: 1080, h: fh } };
 }
-function buildFootage(dir, segments, lay, grade) {
+function buildFootage(dir, segments, lay, grade, light = false) {
+  // The same cut, frame and look as last time: the file is already there. A change to captions,
+  // the hook or the sound then renders in seconds instead of encoding the footage again.
+  const footKey = sha(JSON.stringify([segments.map((s) => [s.src0, s.frames]), lay, grade, light])), keyFile = join(dir, 'assets/footage.key'), footFile = join(dir, 'assets/footage.mp4');
+  if (existsSync(footFile) && statSync(footFile).size > 10000 && existsSync(keyFile) && readFileSync(keyFile, 'utf8') === footKey) return log('footage: the cut has not changed, so it is not encoded again');
+  rmSync(keyFile, { force: true });
   const scale = lay.fit === 'cover'
     ? `scale=${lay.foot.w}:${lay.foot.h}:force_original_aspect_ratio=increase:flags=lanczos,crop=${lay.foot.w}:${lay.foot.h}`
     : `scale=${lay.foot.w}:${lay.foot.h}:flags=lanczos`;
@@ -661,8 +644,12 @@ function buildFootage(dir, segments, lay, grade) {
   writeFileSync(script, v.join(';\n') + ';\n' + segments.map((_, i) => `[v${i}]`).join('') + `concat=n=${segments.length}:v=1:a=0[out]`);
   // x264 at medium is the first choice; on a memory-starved laptop it can refuse to open, so step
   // down rather than fail. The file is checked afterwards: a broken footage file stops the run.
-  const ladder = [['-c:v', 'libx264', '-preset', 'medium', '-crf', '17'], ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-threads', '2']];
-  if (hasAmf()) ladder[lowMemoryMachine() ? 'unshift' : 'push'](['-c:v', 'h264_amf', '-quality', 'quality', '-rc', 'cqp', '-qp_i', '18', '-qp_p', '18']);
+  // light: a long cut, or a source far smaller than the frame (an upscale has no fine detail to
+  // keep). The in-between file is then a quarter of the size, about 17 MB a minute, not 70.
+  const ladder = light
+    ? [['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-threads', '2']]
+    : [['-c:v', 'libx264', '-preset', 'medium', '-crf', '17'], ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-threads', '2']];
+  if (hasAmf() && !light) ladder[lowMemoryMachine() ? 'unshift' : 'push'](['-c:v', 'h264_amf', '-quality', 'quality', '-rc', 'cqp', '-qp_i', '18', '-qp_p', '18']);
   let lastError = null;
   for (const enc of ladder) {
     try {
@@ -670,6 +657,7 @@ function buildFootage(dir, segments, lay, grade) {
       const size = statSync(join(dir, 'assets/footage.mp4')).size;
       if (size < 10000) throw new Error(`footage came out empty (${size} bytes) with ${enc[1]}`);
       if (enc !== ladder[0]) log(`footage encoded with ${enc[1]} ${enc[3]} (the first choice could not start; the computer is low on memory)`);
+      writeFileSync(keyFile, footKey);
       return;
     } catch (e) { lastError = e; }
   }
@@ -677,21 +665,32 @@ function buildFootage(dir, segments, lay, grade) {
 }
 // Soft phrases come up, loud ones stay put: a high-pass for rumble, gentle compression, then a
 // speech normalizer that lifts quiet passages without pumping. "Voice: natural" in the rules skips it.
-const VOICE_LEVEL = 'highpass=f=80,acompressor=threshold=-22dB:ratio=2.5:attack=8:release=140:makeup=2,speechnorm=e=4:r=0.0005:l=1,alimiter=limit=0.95:level=0';
 function buildVoice(dir, segments, hasAudio, duration, style = {}) {
   if (!hasAudio) { ff(['-f', 'lavfi', '-i', `anullsrc=r=48000:cl=stereo:d=${duration}`, 'assets/voice.wav'], dir); return; }
   const a = segments.map((s, i) => { const d = secs(s.frames); return `[0:a]atrim=start=${s.src0}:end=${r3(s.src0 + d)},asetpts=PTS-STARTPTS,afade=t=in:d=0.012,afade=t=out:st=${r3(Math.max(0, d - 0.015))}:d=0.015[a${i}]`; });
   const script = join(dir, 'assets/voice.filter');
-  const level = style.voice === 'natural' ? '' : `,${VOICE_LEVEL}`;
+  // The recording is measured first (rumble, room noise, muddiness) and gets only what it needs.
+  // "Voice: natural" in the rules leaves it exactly as recorded.
+  let care = null;
+  if (style.voice !== 'natural') {
+    let measured = null;
+    try { measured = measureVoice(join(dir, 'assets/raw.mp4')); } catch (e) { log(`voice not measured (${e.message.split('\n')[0]}); using the standard levelling`); }
+    care = { measured, ...voiceChain(measured) };
+    if (measured) log(`voice: ${care.did.join('; ')}`);
+  }
+  const level = care ? `,${care.filter}` : '';
   writeFileSync(script, a.join(';\n') + ';\n' + segments.map((_, i) => `[a${i}]`).join('') + `concat=n=${segments.length}:v=0:a=1${level},aresample=48000[voice]`);
   ff(['-i', 'assets/raw.mp4', '-/filter_complex', script, '-map', '[voice]', '-ac', '2', '-ar', '48000', 'assets/voice.wav'], dir);
+  return care ? { measured: care.measured, did: care.did } : null;
 }
 const SFX = {
-  tap: 'sine=f=150:d=0.18,afade=t=out:d=0.17:curve=exp,volume=1.6',
-  pop: 'sine=f=900:d=0.07,afade=t=out:d=0.065:curve=exp',
-  click: 'sine=f=2200:d=0.05,afade=t=out:d=0.045:curve=exp,volume=0.8',
+  // Shaped, not beeped: the tap is a soft kick (150 Hz falling to 60), the pop a quick rising
+  // bubble, the click a tick of bright noise, the ding a bell with two overtones.
+  tap: "aevalsrc='sin(2*PI*(60*t+3.2*(1-exp(-28*t))))*exp(-16*t)':d=0.3:s=48000,afade=t=out:st=0.22:d=0.08,volume=1.5",
+  pop: "aevalsrc='sin(2*PI*(500*t+2500*t*t))*exp(-45*t)':d=0.1:s=48000,afade=t=out:st=0.07:d=0.03",
+  click: 'anoisesrc=color=white:d=0.03:a=0.5,highpass=f=2500,afade=t=out:d=0.03:curve=exp',
   whoosh: 'anoisesrc=color=pink:d=0.5:a=0.6,highpass=f=250,lowpass=f=3500,afade=t=in:d=0.28:curve=qsin,afade=t=out:st=0.28:d=0.22',
-  ding: 'sine=f=1046:d=0.8,afade=t=out:d=0.78:curve=exp',
+  ding: "aevalsrc='(0.6*sin(2*PI*1046*t)+0.25*sin(2*PI*2093*t)+0.15*sin(2*PI*2887*t))*exp(-5*t)':d=0.9:s=48000,afade=t=out:st=0.7:d=0.2",
 };
 function userSounds() {
   const found = { music: null, sfx: {} };
@@ -723,6 +722,8 @@ function buildMix(dir, plan, style, duration) {
       const s = plan.segments[i], removed = s.src0 - plan.segments[i - 1].src1;
       if (removed >= 1.0 && s.out0 - last >= 1.5) { cues.push(['click', r3(s.out0), 0.12]); last = s.out0; }
     }
+    // Graphics get a sound of their own: a soft whoosh under a step label, a pop under a number.
+    for (const c of plan.motion?.cards || []) cues.push(c.kind === 'step' ? ['whoosh', r3(Math.max(0, c.start - 0.1)), 0.1] : ['pop', c.start, 0.1]);
   }
   const inputs = ['-i', 'assets/voice.wav'], f = [], mix = ['[voice]'];
   f.push(`[0:a]asplit=2[voice][side]`);
@@ -944,11 +945,177 @@ function prepareBroll(dir, broll, lay) {
   return files;
 }
 
+// ---------- draft check: the finished file, start to end ----------
+// One decode gives the black frames, a frozen ending, the loudness, and a tiny 2 fps copy that the
+// face tracker reads, so the face is measured as it is in the finished video (zooms and all).
+function measureDraft(video, work) {
+  mkdirSync(work, { recursive: true });
+  const info = JSON.parse(run('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,width,height,duration,r_frame_rate:format=duration', '-of', 'json', video]));
+  const v = info.streams.find((x) => x.codec_type === 'video'), a = info.streams.find((x) => x.codec_type === 'audio');
+  if (!v) throw new Error('no video stream');
+  const [fn, fd] = String(v.r_frame_rate || '30/1').split('/').map(Number);
+  const probed = { width: v.width, height: v.height, duration: Number(info.format.duration), fps: fd ? fn / fd : fn || FPS, hasAudio: Boolean(a), audioDuration: a && Number(a.duration) ? Number(a.duration) : null };
+  const proxy = join(work, 'check-proxy.mp4'), faceJson = join(work, 'check-face.json');
+  const r = spawnSync('ffmpeg', ['-hide_banner', '-nostats', '-y', '-i', video,
+    '-filter_complex', '[0:v]scale=360:-2,split[a][b];[a]blackdetect=d=0.2:pix_th=0.10,freezedetect=n=-50dB:d=1.5[d];[b]fps=2[p]',
+    '-map', '[d]', ...(a ? ['-map', '0:a:0', '-af', 'ebur128=peak=true:framelog=quiet'] : []), '-f', 'null', '-',
+    '-map', '[p]', '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '30', proxy], { encoding: 'utf8', maxBuffer: 1 << 26, windowsHide: true });
+  if (r.status !== 0) throw new Error(`could not read ${basename(video)}: ${(r.stderr || '').trim().split('\n').pop()}`);
+  let faces = null;
+  try { run('python', [join(root, 'tools/track_face.py'), proxy, faceJson]); faces = JSON.parse(readFileSync(faceJson, 'utf8')).timeline || []; } catch {}
+  for (const f of [proxy, faceJson]) rmSync(f, { force: true });
+  return { probe: probed, ...parseDetect(r.stderr || ''), faces };
+}
+// boxes: where the build put its text (null for a video Fable did not build). Returns the findings,
+// the notes lines, and a sheet of the moments that need a look. Never stops a render: a check
+// that cannot run says so in one line.
+function draftCheck(video, { boxes = null, work, label = '' } = {}) {
+  if (opt['no-check']) return null;
+  try {
+    const started = Date.now();
+    const m = measureDraft(video, work);
+    const findings = checkFindings({ ...m, boxes });
+    const at = [...new Set(findings.filter((f) => f.level !== 'ok').flatMap((f) => f.at || []).map((t) => Math.round(Math.min(Math.max(0, t), m.probe.duration - 0.05) * m.probe.fps)))].slice(0, 12).sort((x, y) => x - y);
+    let sheet = null;
+    if (at.length) {
+      const file = join(work, 'check-moments.jpg'), cols = Math.min(6, at.length);
+      try { ff(['-i', video, '-vf', `select='${at.map((n) => `eq(n\\,${n})`).join('+')}',scale=${m.probe.height > m.probe.width ? 360 : 640}:-2,tile=${cols}x${Math.ceil(at.length / cols)}`, '-fps_mode', 'vfr', '-frames:v', '1', '-update', '1', '-q:v', '4', file]); sheet = file; } catch {}
+    } else rmSync(join(work, 'check-moments.jpg'), { force: true });
+    const v = verdict(findings);
+    log(`check${label ? ` (${label})` : ''}: ${v.line} (${Math.round((Date.now() - started) / 100) / 10} s)`);
+    for (const f of findings.filter((x) => x.level === 'fix')) log(`  fix: ${f.text}`);
+    const shown = sheet ? sheet.slice(root.length + 1).replace(/\\/g, '/') : null;
+    return { findings, verdict: v, sheet, lines: checkLines(findings, shown) };
+  } catch (e) { log(`check skipped: ${e.message.split('\n')[0]}`); return null; }
+}
+// `check <slug>` takes the newest draft or final of that project; `check <file.mp4>` any video.
+function checkCommand(target) {
+  const style = readStyle();
+  let video = existsSync(resolve(target)) && statSync(resolve(target)).isFile() ? resolve(target) : null;
+  const slug = video ? parse(video).name.replace(/[-_](final|v\d+)$/i, '') : target;
+  if (!video) {
+    const re = new RegExp(`^${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(-horizontal)?-(final|v\\d+)\\.mp4$`);
+    const found = outboxes(style).flatMap((d) => readdirSync(d).filter((f) => re.test(f)).map((f) => join(d, f))).map((f) => ({ f, t: statSync(f).mtimeMs })).sort((a, b) => b.t - a.t)[0];
+    if (!found) die(`no draft or final of "${slug}" in the outbox, and no file at ${resolve(target)}`);
+    video = found.f;
+  }
+  // Where the text sits, when a Fable build made this video.
+  const dir = join(projects, slug);
+  let boxes = null;
+  for (const [file, key] of [['assets/plan.json', 'boxes'], ['caption.json', 'boxes'], ['stitch.json', 'boxes']]) {
+    try { const b = JSON.parse(readFileSync(join(dir, file), 'utf8'))[key]; if (Array.isArray(b)) { boxes = b; break; } } catch {}
+  }
+  const work = existsSync(dir) ? join(dir, 'assets') : join(root, '.fable', 'check');
+  log(`checking ${basename(video)}${boxes ? '' : ' (not a Fable build, or built before the check existed: text positions unknown)'}`);
+  opt['no-check'] = false;
+  const c = draftCheck(video, { boxes, work });
+  if (!c) die('the check could not run');
+  const out = deliver(`${slug}-check.md`, style, (p) => writeFileSync(p, [`# ${slug}: draft check`, '', `Video: ${basename(video)}`, '', ...c.lines].join('\n')));
+  console.log('\n' + c.lines.join('\n'));
+  log(`saved: ${out}`);
+}
+
+// ---------- post package: the cover and the post sheet ----------
+// clean is a video without burned-in text to take the cover frame from (the cut footage, or the
+// source of a captioned clip, with range = the part that was used); without one the finished
+// video is used and no title is added, since its own text is already in the frame.
+function makePost({ slug, style, dir, video, clean = null, range = null, title = null, hookEnd = 0, words = [], onScreen = null, tag = null, check = null }) {
+  if (opt['no-post']) return null;
+  try {
+    const hasClean = Boolean(clean && existsSync(clean)), from = hasClean ? clean : video;
+    const info = probe(from), out = probe(video);
+    // Without a clean frame, the hook card's own seconds make the cover: the title is already drawn there.
+    const [a, b] = hasClean && range ? range : !hasClean && hookEnd >= 1.6 ? [0.3, hookEnd + 0.3] : [0, info.duration];
+    const { w: W, h: H } = out.height > out.width * 1.2 ? { w: 1080, h: 1920 } : out.width > out.height * 1.2 ? { w: 1920, h: 1080 } : stitchFrame(out.width, out.height);
+    const work = join(dir, 'assets');
+    mkdirSync(work, { recursive: true });
+    // The frame: --cover-at (seconds into the finished video), or the sharpest one with the face in it.
+    let at = null, face = null, alternates = [];
+    if (opt['cover-at'] !== undefined && Number.isFinite(Number(opt['cover-at']))) at = a + Number(opt['cover-at']);
+    else {
+      try {
+        const r = JSON.parse(run('python', [join(root, 'tools/pick_cover.py'), from, String(a), String(b)]));
+        at = r.pick.t; face = r.pick.face; alternates = r.alternates.map((x) => r3(x.t - a));
+      } catch (e) { log(`cover: taking a frame a third of the way in (${/No module named .cv2./.test(e.message) ? 'pip install opencv-python-headless to pick the sharpest one with a face' : e.message.split('\n').pop()})`); at = a + (b - a) / 3; }
+    }
+    at = Math.min(Math.max(a, at), Math.max(a, b - 0.1));
+    const frame = join(work, 'cover-frame.png'), coverTmp = join(work, 'cover.jpg');
+    ff(['-ss', String(r3(at)), '-i', from, '-frames:v', '1', '-vf', `scale=${W}:${H}:force_original_aspect_ratio=increase:flags=lanczos,crop=${W}:${H}`, '-update', '1', frame]);
+    // The title: --title, or the hook card's words, or the first line on screen. Second line in the accent color.
+    let lines = opt.title ? opt.title.split(/\s+\/\s+/).map((x) => x.trim()).filter(Boolean) : hasClean ? title : null;
+    // A title ends clean: "KA-VOGUE," was a caption leading into the next line; on a cover it stands alone.
+    if (lines?.length) lines = lines.map((l, i) => (i === lines.length - 1 ? l.replace(/[,;:]+(\*?)$/, '$1') : l));
+    if (onScreen) words = screenWords(onScreen);
+    let titled = false;
+    if (lines?.length) {
+      const drawn = lines.map((l, i) => (i === 1 && !l.includes('*') ? `*${l}*` : l));
+      const size = Math.round(H > W ? W * 0.105 : H * 0.1);
+      const center = coverCenter(face, (drawn.length * size * 1.25) / H);
+      writeFileSync(join(work, 'cover-cards.json'), JSON.stringify({ W, H, centerY: Math.round(center * H), maxW: Math.round(W * 0.86), size, color: style.color, accent: style.accent,
+        font: join(fontsDir, 'Montserrat-ExtraBold.ttf'), serif: null, cards: [{ out: 'assets/cover-title.png', lines: drawn, scale: 1 }] }));
+      try {
+        const [card] = JSON.parse(run('python', [join(root, 'tools/caption_cards.py'), 'assets/cover-cards.json'], { cwd: dir }));
+        ff(['-i', frame, '-i', join(dir, card.file), '-filter_complex', `[0:v][1:v]overlay=${card.x}:${card.y}`, '-frames:v', '1', '-update', '1', '-q:v', '2', coverTmp]);
+        titled = true;
+      } catch (e) { log(`cover: no title drawn (${/No module named .PIL./.test(e.message) ? 'pip install pillow' : e.message.split('\n').pop()})`); }
+    }
+    if (!titled) { ff(['-i', frame, '-frames:v', '1', '-update', '1', '-q:v', '2', coverTmp]); lines = null; }
+    const cover = deliver(`${slug}-cover.jpg`, style, (p) => copyFileSync(coverTmp, p));
+    for (const f of [frame, coverTmp, join(work, 'cover-cards.json'), join(work, 'cover-title.png')]) rmSync(f, { force: true });
+    const quiet = check?.findings?.some((f) => /sound track is silent|no sound track/.test(f.text)) ? 'silent' : check?.findings?.some((f) => /^quiet:/.test(f.text)) ? 'quiet' : null;
+    const sheet = postSheet({ slug, video: basename(video), duration: out.duration, frame: `${W}x${H}`, cover: basename(cover), coverAt: r3(at - a), title: lines || title, titled: Boolean(lines),
+      said: onScreen ? [] : sentences(words), onScreen, words, standing: style.hashtags || [], tag, quiet, checkLine: check?.verdict?.line || null });
+    const post = deliver(`${slug}-post.txt`, style, (p) => writeFileSync(p, sheet));
+    for (const f of [cover, post]) { const m = mirror(f, style); if (m) log(`copied to ${m}`); }
+    log(`post package: ${cover} (frame at ${fmt(at - a)}${lines ? ', titled' : ''}) and ${basename(post)}`);
+    return { cover, post, at: r3(at - a), alternates, lines: [
+      `- Post package: ${basename(cover)} (the frame at ${fmt(at - a)}${lines ? `, titled "${lines.join(' / ').replace(/\*/g, '')}"` : hasClean ? ', no title: pass --title "Line one / line two"' : ', taken from the finished video'}) and ${basename(post)} (caption options from the words in the video, hashtags, a before-you-post list).${alternates.length ? ` Other good frames: ${alternates.map((x) => fmt(x)).join(', ')}; switch with \`node fable.mjs post ${slug} --cover-at <seconds>\`.` : ''}`, ''] };
+  } catch (e) { log(`post package skipped: ${e.message.split('\n')[0]}`); return null; }
+}
+// `post <slug>` makes the package again for a project's newest final (or draft); `post <file.mp4>`
+// makes a cover and a bare sheet for any video.
+function postCommand(target) {
+  const style = readStyle();
+  const file = existsSync(resolve(target)) && statSync(resolve(target)).isFile() ? resolve(target) : null;
+  const slug = opt.slug || (file ? parse(file).name.replace(/[-_](final|v\d+)$/i, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') : target);
+  const dir = join(projects, slug);
+  let video = file;
+  if (!video) {
+    const re = new RegExp(`^${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(final|v\\d+)\\.mp4$`);
+    const found = outboxes(style).flatMap((d) => readdirSync(d).filter((f) => re.test(f)).map((f) => join(d, f))).map((f) => ({ f, t: statSync(f).mtimeMs, final: /-final\.mp4$/.test(f) })).sort((x, y) => y.final - x.final || y.t - x.t)[0];
+    if (!found) die(`no final or draft of "${slug}" in the outbox, and no file at ${resolve(target)}`);
+    video = found.f;
+  }
+  const read = (f) => { try { return JSON.parse(readFileSync(join(dir, f), 'utf8')); } catch { return null; } };
+  const plan = read('assets/plan.json'), cap = read('caption.json'), st = read('stitch.json');
+  const wordsOf = (texts) => texts.flatMap((t) => t.replace(/\*/g, '').split(/\s+/)).filter(Boolean).map((text) => ({ text }));
+  let args = { clean: null, title: null, words: [], onScreen: null, tag: null, check: null };
+  // A clean frame for the cover: the cut footage; or, when it was cleaned away, the working copy or
+  // the original itself, inside the longest piece that was kept (its times are source times).
+  const cleanSource = () => {
+    if (existsSync(join(dir, 'assets/footage.mp4'))) return { clean: join(dir, 'assets/footage.mp4') };
+    const doc = read('edit.json'), from = [join(dir, 'assets/raw.mp4'), doc?.source?.file].find((f) => f && existsSync(f));
+    const longest = (doc?.segments || []).slice().sort((x, y) => (y.src1 - y.src0) - (x.src1 - x.src0))[0];
+    return from && longest ? { clean: from, range: [longest.src0, longest.src1] } : { clean: null };
+  };
+  if (plan && !file) args = { ...cleanSource(), title: plan.hook?.lines || null, hookEnd: plan.hook?.end || 0, words: plan.words || [], onScreen: null, tag: plan.tag || null, check: plan.check ? { verdict: plan.check, findings: plan.check.findings || [] } : null };
+  else if (cap && !file) {
+    const texts = cap.captions.map((c) => c.lines.join(' ').replace(/\*/g, ''));
+    const first = cap.captions.find((c) => c.tags.includes('title')) || cap.captions[0];
+    args = { clean: cap.source, range: [cap.trim?.start || 0, (cap.trim?.start || 0) + cap.duration], title: first.lines, words: wordsOf(texts), onScreen: texts, tag: cap.tag || null, check: cap.check ? { verdict: cap.check, findings: cap.check.findings || [] } : null };
+  } else if (st && !file) args = { clean: null, title: null, words: wordsOf(st.caption ? [st.caption] : []), onScreen: st.caption ? [st.caption] : null, tag: st.tag || null, check: st.check ? { verdict: st.check, findings: st.check.findings || [] } : null };
+  opt['no-post'] = false;
+  const made = makePost({ slug, style, dir: existsSync(dir) ? dir : join(root, '.fable', 'post'), video, ...args });
+  if (!made) die('the post package could not be made');
+  console.log('\n' + readFileSync(made.post, 'utf8'));
+}
+
 // ---------- the pipeline ----------
-function nextVersion(slug, suffix) {
+// Counts versions in every outbox folder, so a v3 never overwrites a v1 kept on Drive.
+function nextVersion(slug, suffix, style) {
   mkdirSync(outbox, { recursive: true });
   const re = new RegExp(`^${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}${suffix}-v(\\d+)\\.mp4$`);
-  const n = readdirSync(outbox).map((f) => Number(f.match(re)?.[1] || 0)).reduce((a, b) => Math.max(a, b), 0);
+  const n = outboxes(style).flatMap((d) => readdirSync(d)).map((f) => Number(f.match(re)?.[1] || 0)).reduce((a, b) => Math.max(a, b), 0);
   return n + 1;
 }
 function render(dir, compositionFile, out, quality) {
@@ -966,6 +1133,7 @@ async function build(dir, edit, { quality = 'draft', render: doRender = true, fi
   const src = edit.source;
   const style = { ...readStyle({ vertical: src.height > src.width, duration: src.duration }), ...(edit.style || {}) };
   validateEdit(edit);
+  restoreRaw(dir, edit);
   const tl = timeline(edit.segments, raw.words || [], edit.fixes || {}, edit.extra || []);
   if (tl.dropped.length) log(`${tl.dropped.length} transcript word${tl.dropped.length > 1 ? 's' : ''} fell inside cuts: ${tl.dropped.map((d) => `"${d.text}"@${d.at}s`).join(', ')}`);
   const scriptFile = edit.script?.file && [join(dirname(edit.source.file), edit.script.file)].find((p) => existsSync(p));
@@ -977,14 +1145,24 @@ async function build(dir, edit, { quality = 'draft', render: doRender = true, fi
   if (face) style.face = face;
   // The house rule for AI-made footage: a tag on every frame. From edit.json "tag" or --tag.
   const tag = edit.tag || opt.tag || null;
-  const plan = { slug: edit.slug, duration: tl.duration, segments: tl.segments, hook, hookCandidates: candidates, captions: buildCaptions(tl.words, style, 0, tl.duration), words: tl.words, dropped: tl.dropped, network: [], face, tag };
+  // Motion ("Graphics:" in the style): punch-ins and cards, planned from the words on every build so
+  // they follow the cut. edit.json "motion": false turns it off; an object there replaces the plan.
+  // Projects made before motion existed (version 1) keep their look, so a draft approved without
+  // it does not gain zooms in its final; "motion": true opts one in.
+  const motion = edit.motion === false || (!(edit.version >= 2) && edit.motion === undefined) ? { zooms: [], cards: [] }
+    : edit.motion && typeof edit.motion === 'object' ? { zooms: edit.motion.zooms || [], cards: edit.motion.cards || [], byHand: true }
+      : planMotion(tl.words, tl.segments, tl.duration, style, hookEnd);
+  // Where the text goes for this footage. On a close-up it moves under the chin, and there the hook
+  // card and the captions take turns: captions start when the card ends.
+  const placed = captionLayout(layoutFor(style.format === 'horizontal' ? 'horizontal' : 'vertical', src), style);
+  const plan = { slug: edit.slug, duration: tl.duration, segments: tl.segments, hook, hookCandidates: candidates, captions: buildCaptions(tl.words, style, hook && placed.hookShared ? hookEnd : 0, tl.duration), placed: { moved: placed.moved, hookShared: Boolean(hook) && placed.hookShared }, words: tl.words, dropped: tl.dropped, network: [], face, tag, motion };
   if (edit.transcription?.provider === 'groq') plan.network.push('audio was sent to Groq for transcription');
   const formats = style.format === 'both' ? ['vertical', 'horizontal'] : [style.format];
   const useBrowser = (edit.style?.engine || opt.engine) === 'browser' || !hasFastFonts(fontsDir);
   log(`cut: ${src.duration.toFixed(1)}s -> ${tl.duration.toFixed(1)}s in ${tl.segments.length} pieces, ${tl.words.length} words, captions: ${style.captions}`);
   const broll = Array.isArray(edit.broll) ? edit.broll : style.privacy === 'local' ? [] : await fetchBroll(dir, tl, style, hookEnd);
   if (broll.length && !Array.isArray(edit.broll)) plan.network.push(`spoken key words were sent to ${broll[0].provider} to find stock clips`);
-  buildVoice(dir, tl.segments, src.hasAudio, tl.duration, style);
+  plan.voice = buildVoice(dir, tl.segments, src.hasAudio, tl.duration, style) || null;
   const mixInfo = buildMix(dir, plan, style, tl.duration);
   plan.gate = hookGate(plan, style, layoutFor(formats[0], src));
   plan.mix = mixInfo;
@@ -992,16 +1170,19 @@ async function build(dir, edit, { quality = 'draft', render: doRender = true, fi
   const savePlan = () => writeFileSync(join(dir, 'assets/plan.json'), JSON.stringify({ ...plan, style }, null, 2));
   savePlan();
   const outputs = [], renders = [];
+  let checkNotes = null, post = null;
   for (const fmt of formats) {
     const lay = layoutFor(fmt, src);
     plan.broll = prepareBroll(dir, broll, lay);
     const file = fmt === formats[0] ? 'index.html' : 'compositions/horizontal.html';
-    if (fmt === formats[0]) buildFootage(dir, tl.segments, lay, style.grade);
+    // Nothing is rendered, so nothing is encoded: the plan, the voice and the mix are enough to judge a cut.
+    const light = tl.duration > 180 || src.width * src.height < 0.5 * lay.foot.w * lay.foot.h;
+    if (!doRender) { /* no footage */ } else if (fmt === formats[0]) buildFootage(dir, tl.segments, lay, style.grade, light);
     else {
       // The second format needs its own footage framing. Keep it beside the first.
       const first = join(dir, 'assets/footage.mp4'), keep = join(dir, 'assets/footage-primary.mp4');
       copyFileSync(first, keep);
-      buildFootage(dir, tl.segments, lay, style.grade);
+      buildFootage(dir, tl.segments, lay, style.grade, light);
       copyFileSync(join(dir, 'assets/footage.mp4'), join(dir, 'assets/footage-horizontal.mp4'));
       copyFileSync(keep, first);
     }
@@ -1020,7 +1201,7 @@ async function build(dir, edit, { quality = 'draft', render: doRender = true, fi
     plan.memory = memoryCheck();
     if (useBrowser && lowMemoryMachine()) log('browser renderer on an 8 GB machine: one worker, minutes per draft, and Chrome must be closed. Use it only for motion-graphics specials.');
     const suffix = fmt === 'horizontal' && formats.length > 1 ? '-horizontal' : '';
-    const name = finalName ? `${edit.slug}${suffix}-final.mp4` : `${edit.slug}${suffix}-v${nextVersion(edit.slug, suffix)}.mp4`;
+    const name = finalName ? `${edit.slug}${suffix}-final.mp4` : `${edit.slug}${suffix}-v${nextVersion(edit.slug, suffix, style)}.mp4`;
     const out = `renders/${parse(name).name}.mp4`;
     let rendered;
     if (useBrowser) {
@@ -1029,21 +1210,30 @@ async function build(dir, edit, { quality = 'draft', render: doRender = true, fi
     } else {
       const footage = fmt === formats[0] ? 'assets/footage.mp4' : 'assets/footage-horizontal.mp4';
       if (footage !== 'assets/footage.mp4') copyFileSync(join(dir, footage), join(dir, 'assets/footage.mp4'));
-      const r = renderFast({ dir, plan, lay, style, out, quality, ff, fontsDir, hasAmf: hasAmf(), lowMemory: lowMemoryMachine() });
+      const r = renderFast({ dir, plan, lay, style, out, quality, ff, fontsDir, hasAmf: hasAmf(), lowMemory: lowMemoryMachine(), light });
       rendered = r.out;
       renders.push({ engine: `ffmpeg (${r.encoder})`, seconds: r.seconds });
       log(`rendered ${out} in ${r.seconds}s with ${r.encoder}`);
     }
-    copyFileSync(rendered, join(outbox, name));
-    outputs.push(join(outbox, name));
-    const mirrored = mirror(join(outbox, name), style);
+    const saved = deliver(name, style, (p) => copyFileSync(rendered, p));
+    outputs.push(saved);
+    if (style.saveTo && saved.startsWith(resolve(style.saveTo))) log(`saved to ${saved}`);
+    const mirrored = mirror(saved, style);
     if (mirrored) log(`copied to ${mirrored}`);
-    if (fmt === formats[0]) { try { plan.review = reviewSheets(dir, rendered, plan, ff); } catch (e) { log(`review sheets skipped: ${e.message.split('\n')[0]}`); } }
+    if (fmt === formats[0]) {
+      try { plan.review = reviewSheets(dir, rendered, plan, ff); } catch (e) { log(`review sheets skipped: ${e.message.split('\n')[0]}`); }
+      // The draft check reads the finished file. A hand-edited page may put text anywhere, so its positions are not assumed.
+      plan.boxes = plan.handEdited?.includes(file) && useBrowser ? null : textBoxes(plan, lay, style);
+      const c = draftCheck(rendered, { boxes: plan.boxes, work: join(dir, 'assets') });
+      if (c) { plan.check = { ...c.verdict, findings: c.findings }; checkNotes = c.lines; }
+      // A final goes out with its cover and post sheet. The cover frame comes from the cut footage, which has no text on it.
+      if (finalName) post = makePost({ slug: edit.slug, style, dir, video: rendered, clean: join(dir, 'assets/footage.mp4'), title: hook?.lines || null, hookEnd, words: tl.words, tag, check: c });
+    }
   }
   plan.renders = renders;
   savePlan();
   cleanup(dir);
-  return { plan, style, outputs, mixInfo, broll, renders };
+  return { plan, style, outputs, mixInfo, broll, renders, checkNotes, post };
 }
 
 function notes(dir, edit, result, suggestions) {
@@ -1059,13 +1249,19 @@ function notes(dir, edit, result, suggestions) {
     `- Captions: ${style.captions}${style.captions !== 'none' ? `, ${style.position} third, ${style.color}${style.captions !== 'subtitles' ? ` with ${style.accent} accents` : ''}` : ''}. ${plan.words.length} of ${edit.transcription?.words ?? plan.words.length} transcript words kept${edit.transcription?.voicedSeconds ? `; ${(edit.transcription.words / edit.transcription.voicedSeconds).toFixed(1)} words per voiced second` : ''}${plan.dropped?.length ? `; ${plan.dropped.length} fell inside cuts` : ''}.`,
     edit.script ? `- Script "${edit.script.file}": ${edit.script.matched} of ${edit.script.script} words matched; ${edit.script.changed} shown as written, ${edit.script.inserted} inserted where the model missed them, ${edit.script.dropped} transcript words not in the script left uncaptioned (the footage is untouched; cut it with segments if it should go).` : null,
     edit.transcription?.missed?.length ? `- LOW COVERAGE: voice with no transcript words at ${edit.transcription.missed.map((m) => `${fmt(m.start)}-${fmt(m.end)}`).join(', ')} (source time). Kept uncut. Listen there and add words with "extra" if needed.` : null,
-    plan.hook ? `- Hook card for the first ${plan.hook.end} s: "${plan.hook.lines.join(' / ')}" (${plan.hook.pattern || 'custom'}: ${plan.hook.why || 'set by hand'}). Captions keep running under it.` : '- No hook text (per your style).',
+    plan.hook ? `- Hook card for the first ${plan.hook.end} s: "${plan.hook.lines.join(' / ')}" (${plan.hook.pattern || 'custom'}: ${plan.hook.why || 'set by hand'}). ${plan.placed?.hookShared ? 'Captions start when it ends: under the chin there is room for one at a time.' : 'Captions keep running under it.'}` : '- No hook text (per your style).',
+    plan.placed?.moved ? '- Close-up: the face fills the top of the frame, so the text sits under the chin, not in the upper third where it would cover the eyes.' : null,
     `- Format ${style.format}, color ${style.grade}${result.renders?.[0]?.engine?.startsWith('browser') ? ', slow push-in on every shot' : ''}.`,
+    plan.motion?.zooms?.length || plan.motion?.cards?.length
+      ? `- Motion (graphics: ${plan.motion.byHand ? 'set by hand in edit.json' : style.graphics}): ${plan.motion.zooms.length} punch-in${plan.motion.zooms.length === 1 ? '' : 's'}${plan.motion.zooms.length ? ` (${plan.motion.zooms.map((z) => `${fmt(z.start)} "${z.on || ''}"`).join(', ')})` : ''}${plan.motion.cards.length ? `; cards: ${plan.motion.cards.map((c) => `"${c.text}" at ${fmt(c.start)}`).join(', ')}` : ''}. ${result.renders?.[0]?.engine?.startsWith('browser') ? 'The browser renderer does not draw these; it has its own push-in.' : 'Drop one by copying "motion" from assets/plan.json into edit.json and deleting it; "motion": false turns all of it off.'}`
+      : style.graphics === 'minimal' ? '- Motion: none (graphics: minimal in your style).' : null,
     plan.tag ? `- Tag "${plan.tag}" on every frame, top right (house rule for AI-made footage).` : null,
+    result.post ? result.post.lines[0] : null,
     result.renders?.length ? `- Rendered with ${result.renders.map((r) => r.engine + (r.seconds ? ` in ${r.seconds} s` : '')).join(' and ')}.` : null,
     plan.memory?.hogs?.length ? `- Memory was tight (${plan.memory.free} GB free): ${plan.memory.hogs.slice(0, 3).join(', ')}. Fable used the light encoder path.` : null,
     `- Privacy: ${plan.network?.length ? plan.network.join('; ') + '. Everything else stayed on this computer.' : 'nothing left this computer.'}${style.privacy === 'local' ? ' (local-only mode)' : ''}`,
     plan.handEdited?.length ? `- ${plan.handEdited.join(', ')} was edited by hand and was kept; the freshly generated version sits beside it as *.generated.html. Render the hand-edited one with npx hyperframes render.` : null,
+    plan.voice?.measured ? `- Voice: ${plan.voice.did.join('; ')}. Measured on this recording first; "Voice: natural" in your rules leaves it as recorded.` : style.voice === 'natural' ? '- Voice: as recorded (your rule).' : null,
     `- Sound: ${style.sound === 'voice' ? 'voice only' : `${result.mixInfo.cues.length} soft effects`}${result.mixInfo.music ? `, music bed "${result.mixInfo.music}" ducked under the voice` : ''}, mastered to -14 LUFS.`,
     result.broll.length
       ? `- B-roll: ${result.broll.length} free stock clip${result.broll.length > 1 ? 's' : ''} on the words ${result.broll.map((b) => `"${b.query}" (${fmt(b.at)}, ${b.provider}, ${b.author || 'unknown'})`).join(', ')}. Sources in assets/broll/ledger.json. Your own clips in inbox/ beat stock: tell your agent which ones.`
@@ -1091,15 +1287,38 @@ function notes(dir, edit, result, suggestions) {
     for (const s of suggestions) lines.push(`- ${fmt(s.start)}-${fmt(s.end)} (source time), ${s.kind}: ${s.reason}. ${s.why[0].toUpperCase()}${s.why.slice(1)}.`);
     lines.push('');
   }
+  if (result.checkNotes) lines.push(...result.checkNotes);
   lines.push('## Give notes', '', 'Say what to change in plain words ("faster", "captions lower", "cut the part about X", "approved").',
     'Your agent edits edit.json (segments are source-time in/out points; fixes change or drop a word by its number; hook and style override my-style.md) and rebuilds.', '');
-  const p = join(outbox, `${edit.slug}-notes.md`);
   if (style.copyTo) lines.splice(lines.indexOf('## Give notes'), 0, `Copies of the drafts and these notes go to ${style.copyTo}.`, '');
-  writeFileSync(p, lines.join('\n'));
+  const p = deliver(`${edit.slug}-notes.md`, style, (f) => writeFileSync(f, lines.join('\n')));
   mirror(p, style);
   return p;
 }
 const fmt = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${(s % 60).toFixed(2).padStart(5, '0')}`;
+
+// One normalized copy to cut from: constant 30 fps, rotation baked in, at most 1920 on the long side.
+// The same source always gives the same copy, which is why `clean` may remove it: build() makes it
+// again from the original when it is missing.
+function normalize(source, dir, info = probe(source)) {
+  const long = Math.max(info.width, info.height), k = Math.min(1, 1920 / long);
+  const tw = Math.round(info.width * k / 2) * 2, th = Math.round(info.height * k / 2) * 2;
+  const audioArgs = info.hasAudio ? ['-map', '0:a:0', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'] : ['-an'];
+  log(`normalizing to ${tw}x${th} @ ${FPS} fps`);
+  mkdirSync(join(dir, 'assets'), { recursive: true });
+  ff(['-i', source, '-map', '0:v:0', ...audioArgs, '-vf', `scale=${tw}:${th}:flags=lanczos`, '-r', String(FPS), '-fps_mode', 'cfr', '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', join(dir, 'assets/raw.mp4')]);
+  return probe(join(dir, 'assets/raw.mp4'));
+}
+// A cleaned project has no working copy. Bring it back from the original before anything is cut.
+function restoreRaw(dir, edit) {
+  if (existsSync(join(dir, 'assets/raw.mp4'))) return;
+  const source = edit.source?.file;
+  if (!source || !existsSync(source)) die(`${edit.slug}: the working copy was cleaned and the original video is not at ${source || '(unknown)'}. Put the original back there and run this again.`);
+  log(`${edit.slug} was cleaned; copying the original in again`);
+  const norm = normalize(source, dir);
+  if (Math.abs(norm.duration - edit.source.duration) > 0.2) log(`the original is now ${norm.duration.toFixed(1)} s, it was ${edit.source.duration.toFixed(1)} s when this was edited: check the cut, the file may have been replaced`);
+  for (const d of ['assets/sfx', 'compositions', 'renders']) mkdirSync(join(dir, d), { recursive: true });
+}
 
 async function edit(video) {
   const source = resolve(video);
@@ -1110,13 +1329,7 @@ async function edit(video) {
   const style = readStyle({ vertical: info.height > info.width, duration: info.duration });
   const lay = layoutFor(style.format === 'both' ? 'vertical' : style.format, info);
   const dir = newProject(slug, lay);
-  // One normalized copy to cut from: constant 30 fps, rotation baked in, at most 1920 on the long side.
-  const long = Math.max(info.width, info.height), k = Math.min(1, 1920 / long);
-  const tw = Math.round(info.width * k / 2) * 2, th = Math.round(info.height * k / 2) * 2;
-  const audioArgs = info.hasAudio ? ['-map', '0:a:0', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'] : ['-an'];
-  log(`normalizing to ${tw}x${th} @ ${FPS} fps`);
-  ff(['-i', source, '-map', '0:v:0', ...audioArgs, '-vf', `scale=${tw}:${th}:flags=lanczos`, '-r', String(FPS), '-fps_mode', 'cfr', '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', join(dir, 'assets/raw.mp4')]);
-  const norm = probe(join(dir, 'assets/raw.mp4'));
+  const norm = normalize(source, dir, info);
   // A file that is still copying, or stopped copying, has a full header and a short body.
   if (info.duration - norm.duration > 1.0) {
     rmSync(dir, { recursive: true, force: true });
@@ -1158,7 +1371,7 @@ async function edit(video) {
   const missed = info.hasAudio ? untranscribed(words, silences, norm.duration) : [];
   if (missed.length) log(`voice without words at ${missed.map((m) => `${m.start}-${m.end}s`).join(', ')}: kept, check the transcript there`);
   const editDoc = {
-    version: 1, slug, created: new Date().toISOString(),
+    version: 2, slug, created: new Date().toISOString(),
     source: { file: source, duration: norm.duration, width: norm.width, height: norm.height, hasAudio: info.hasAudio },
     transcription: { provider, words: words.length, voicedSeconds: r3(norm.duration - silences.reduce((a, s) => a + (Math.min(s.end, norm.duration) - s.start), 0)), missed },
     style: {}, segments: cuts.keeps.map((k) => ({ src0: r3(k.src0), src1: r3(k.src1) })),
@@ -1166,7 +1379,7 @@ async function edit(video) {
     suggestions: cuts.suggestions.map((s) => ({ ...s, start: r3(s.start), end: r3(s.end) })),
     fixes: scriptFixes || {}, extra: scriptExtra || [],
     script: scriptInfo,
-    _help: 'EDIT THESE: segments (kept source ranges in order, seconds; the only thing that decides the cut), fixes {"<word index in raw.json>": "new text" or ""}, extra [{"text":"Amen.","start":s,"end":s}] in source time for words the transcript missed, hook (a candidate number from the notes, {"lines":[..],"end":seconds}, or null), style (overrides: format/captions/position/color/accent/hook/pace/grade/sound/broll/retakes/stutters/privacy/engine fast|browser), broll (delete one to drop it, [] for none, remove the key to search again). READ ONLY: source, transcription, removed, suggestions (what Fable did and saw; editing them changes nothing). assets/plan.json is the computed result.',
+    _help: 'EDIT THESE: segments (kept source ranges in order, seconds; the only thing that decides the cut), fixes {"<word index in raw.json>": "new text" or ""}, extra [{"text":"Amen.","start":s,"end":s}] in source time for words the transcript missed, hook (a candidate number from the notes, {"lines":[..],"end":seconds}, or null), style (overrides: format/captions/position/color/accent/hook/pace/grade/sound/broll/retakes/stutters/privacy/engine fast|browser), broll (delete one to drop it, [] for none, remove the key to search again), motion (false for no punch-ins or cards; or copy "motion" from assets/plan.json here and delete or retime a zoom or card, times are on the cut timeline; style.graphics minimal|some|heavy sets how many). READ ONLY: source, transcription, removed, suggestions (what Fable did and saw; editing them changes nothing). assets/plan.json is the computed result.',
   };
   writeFileSync(join(dir, 'edit.json'), JSON.stringify(editDoc, null, 2));
   const result = await build(dir, editDoc, { quality: opt.quality, render: !opt['no-render'] });
@@ -1180,7 +1393,7 @@ async function edit(video) {
 
 // edit.json is hand-edited, so it is checked before it is trusted. Problems stop the build with a
 // plain message; things that are merely ignored get a warning.
-const KNOWN_KEYS = new Set(['version', 'slug', 'created', 'source', 'transcription', 'script', 'style', 'segments', 'removed', 'deletes', 'suggestions', 'fixes', 'extra', 'hook', 'broll', 'tag', '_help']);
+const KNOWN_KEYS = new Set(['version', 'slug', 'created', 'source', 'transcription', 'script', 'style', 'segments', 'removed', 'deletes', 'suggestions', 'fixes', 'extra', 'hook', 'broll', 'motion', 'tag', '_help']);
 function validateEdit(doc) {
   const d = doc.source?.duration;
   if (!Array.isArray(doc.segments) || !doc.segments.length) die('edit.json: segments must be a non-empty list of {src0, src1}');
@@ -1205,7 +1418,7 @@ async function rebuild(slug, finalRender = false) {
   const result = await build(dir, doc, { quality: finalRender ? (opt.quality === 'draft' ? 'standard' : opt.quality) : opt.quality, render: !opt['no-render'], finalName: finalRender });
   // A rebuild that changed nothing should look like one.
   if (before) {
-    const p = result.plan, same = before.duration === p.duration && before.segments.length === p.segments.length && before.words.length === p.words.length && JSON.stringify(before.hook) === JSON.stringify(p.hook) && JSON.stringify(before.captions) === JSON.stringify(p.captions);
+    const p = result.plan, same = before.duration === p.duration && before.segments.length === p.segments.length && before.words.length === p.words.length && JSON.stringify(before.hook) === JSON.stringify(p.hook) && JSON.stringify(before.captions) === JSON.stringify(p.captions) && JSON.stringify(before.motion || null) === JSON.stringify(p.motion || null);
     log(same ? 'rebuild: nothing changed in the cut, captions, or hook (edit segments, fixes, extra, hook, or style to change the video)'
       : `rebuild: pieces ${before.segments.length} -> ${p.segments.length}, duration ${before.duration}s -> ${p.duration}s, words ${before.words.length} -> ${p.words.length}, hook end ${before.hook?.end ?? '-'} -> ${p.hook?.end ?? '-'}`);
   }
@@ -1248,6 +1461,15 @@ function stitch(folder) {
   const lines = caption ? wrapCaption(caption) : [];
   writeFileSync(join(dir, 'assets/caption.txt'), lines.join('\n'));
   if (tag) writeFileSync(join(dir, 'assets/tag.txt'), tag);
+  // Timed lines under the caption ("start-end text"), e.g. a word the clip's voice swallows. Kept in
+  // stitch.json so a later run (--final) draws them too.
+  const prev = existsSync(join(dir, 'stitch.json')) ? JSON.parse(readFileSync(join(dir, 'stitch.json'), 'utf8')) : {};
+  const subs = opt.sub ? opt.sub.filter((s) => s.trim()).map((s) => {
+    const m = s.match(/^\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)[\s:]+(.+)$/);
+    if (!m) die(`--sub wants "start-end text", got: ${s}`);
+    return { start: Number(m[1]), end: Number(m[2]), text: m[3].trim() };
+  }) : prev.subs || [];
+  subs.forEach((s, i) => writeFileSync(join(dir, `assets/sub${i}.txt`), s.text));
 
   const inputs = [], chain = [], pairs = [];
   order.forEach((c, i) => {
@@ -1263,24 +1485,39 @@ function stitch(folder) {
   const draw = [];
   // Centered near 60% height: lower-middle, clear of the face and of the bottom 15% (app buttons).
   if (lines.length) draw.push(`drawtext=fontfile=assets/caption.ttf:textfile=assets/caption.txt:fontsize=${size}:fontcolor=white:line_spacing=${Math.round(size * 0.22)}:text_align=C:x=(w-text_w)/2:y=min(h*0.60-text_h/2\\,h*0.85-text_h):borderw=${Math.max(2, Math.round(size / 16))}:bordercolor=black@0.85:shadowx=2:shadowy=3:shadowcolor=black@0.5`);
+  if (subs.length) {
+    // Same look, about 60% the size, just under the caption block (or where it would sit).
+    const sub = Math.round(size * 0.6), gap = Math.round(size * 0.35);
+    const blockH = lines.length ? lines.length * size + (lines.length - 1) * Math.round(size * 0.22) : 0;
+    const top = Math.min(H * 0.6 - blockH / 2, H * 0.85 - blockH);
+    const y = Math.round(Math.min(top + blockH + (lines.length ? gap : 0), H * 0.85 - sub));
+    subs.forEach((s, i) => draw.push(`drawtext=fontfile=assets/caption.ttf:textfile=assets/sub${i}.txt:fontsize=${sub}:fontcolor=white:x=(w-text_w)/2:y=${y}:borderw=${Math.max(2, Math.round(sub / 14))}:bordercolor=black@0.85:shadowx=2:shadowy=2:shadowcolor=black@0.5:enable='between(t\\,${s.start}\\,${s.end})'`));
+  }
   if (tag) draw.push(`drawtext=fontfile=assets/caption.ttf:textfile=assets/tag.txt:fontsize=${Math.round(W * 0.03)}:fontcolor=white@0.85:x=w-text_w-${Math.round(W * 0.04)}:y=h*0.13:borderw=2:bordercolor=black@0.6`);
   chain.push(`[cat]${draw.length ? draw.join(',') : 'null'},format=yuv420p[v]`);
 
   const final = !!opt.final;
-  const out = join(outbox, final ? `${slug}-final.mp4` : `${slug}-v${nextVersion(slug, '')}.mp4`);
+  const outName = final ? `${slug}-final.mp4` : `${slug}-v${nextVersion(slug, '', style)}.mp4`;
+  const rendered = join(dir, outName);
   const crf = final ? (opt.quality === 'high' ? 16 : 18) : ({ standard: 18, high: 16 }[opt.quality] ?? 20);
   memoryCheck();
-  log(`stitching ${order.length} clips (${by} order) into ${basename(out)}`);
-  ff([...inputs, '-filter_complex', chain.join(';'), '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-preset', final ? 'medium' : 'veryfast', '-crf', String(crf), '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', out], dir);
-  const total = probe(out).duration;
+  log(`stitching ${order.length} clips (${by} order) into ${outName}`);
+  ff([...inputs, '-filter_complex', chain.join(';'), '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-preset', final ? 'medium' : 'veryfast', '-crf', String(crf), '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', rendered], dir);
+  const total = probe(rendered).duration;
   // One frame from the middle of each clip, side by side: checks order and caption placement.
   let t = 0;
   const picks = order.map((c) => { const at = t + c.duration / 2; t += c.duration; return Math.round(at * fps); });
-  try { ff(['-i', out, '-vf', `select='${picks.map((n) => `eq(n\\,${n})`).join('+')}',scale=360:-2,tile=${order.length}x1`, '-frames:v', '1', '-update', '1', 'assets/review-shots.png'], dir); } catch {}
+  try { ff(['-i', rendered, '-vf', `select='${picks.map((n) => `eq(n\\,${n})`).join('+')}',scale=360:-2,tile=${order.length}x1`, '-frames:v', '1', '-update', '1', 'assets/review-shots.png'], dir); } catch {}
 
-  const notesPath = join(outbox, `${slug}-notes.md`);
-  writeFileSync(join(dir, 'stitch.json'), JSON.stringify({ slug, source: src, brief: briefFile || null, order: order.map((c) => c.name), by, caption: caption || null, tag, frame: `${W}x${H}`, fps, duration: r3(total) }, null, 2) + '\n');
-  writeFileSync(notesPath, [
+  // Where the caption sits, for the draft check.
+  const boxes = [];
+  if (lines.length) { const bh = lines.length * size + (lines.length - 1) * Math.round(size * 0.22), top = Math.min(H * 0.6 - bh / 2, H * 0.85 - bh), bw = Math.min(W * 0.92, longest * size * 0.64); boxes.push({ kind: 'caption', text: lines.join(' '), start: 0, end: total, x0: Math.round((W - bw) / 2), x1: Math.round((W + bw) / 2), y0: Math.round(top), y1: Math.round(top + bh) }); }
+  const check = draftCheck(rendered, { boxes, work: join(dir, 'assets') });
+  const out = deliver(outName, style, (p) => copyFileSync(rendered, p));
+  const post = final ? makePost({ slug, style, dir, video: rendered, title: null, words: (caption || '').split(/\s+/).filter(Boolean).map((text) => ({ text })), onScreen: caption ? [caption] : null, tag, check }) : null;
+  rmSync(rendered, { force: true }); // one copy only: the laptop is short on disk
+  writeFileSync(join(dir, 'stitch.json'), JSON.stringify({ slug, source: src, brief: briefFile || null, order: order.map((c) => c.name), by, caption: caption || null, subs, tag, frame: `${W}x${H}`, fps, duration: r3(total), boxes, check: check ? { ...check.verdict, findings: check.findings } : null }, null, 2) + '\n');
+  const notesPath = deliver(`${slug}-notes.md`, style, (p) => writeFileSync(p, [
     `# ${slug}`, '',
     `${final ? 'Final' : 'Draft'}: ${basename(out)} (${W}x${H}, ${r3(total)} s, H.264/AAC)`,
     `Source: ${src}${briefFile ? `, brief ${briefFile}` : ''}`, '',
@@ -1290,16 +1527,268 @@ function stitch(folder) {
     skipped.length ? `- Left out (not in the brief): ${skipped.map((c) => c.name).join(', ')}.` : null,
     '- Each clip keeps its own audio. No music, no sound effects, no speed changes, no pause cuts.',
     caption ? `- Caption on the whole video: "${lines.join(' / ')}", white bold, black outline, centered near 60% height, clear of the bottom 15%.` : '- No caption (none in a brief; add one with --caption "...").',
+    ...subs.map((s) => `- Subtitle under the caption, ${s.start}-${s.end} s: "${s.text}".`),
     tag ? `- House rule: "${tag}" tag top right on every frame.` : '- No AI tag (nothing says the clips are AI-made; add --tag AI-generated if they are).',
     '- Nothing left the computer: no transcription, no uploads.', '',
+    ...(post ? post.lines : []),
+    ...(check ? check.lines : []),
     '## Check', '',
     `- fable/video-projects/${slug}/assets/review-shots.png: one frame per clip, for order and caption placement.`,
     briefFile && /upload|save (it )?back|drive folder/i.test(text(briefFile)) ? '- The brief asks for the video to be saved back to its folder. Fable never uploads on its own; your agent copies it there when you say so.' : null,
     final ? null : `- Approved? \`node fable.mjs stitch "${folder}" --final\` writes ${slug}-final.mp4. Change the caption with --caption "...".`,
-  ].filter((l) => l !== null).join('\n') + '\n');
+  ].filter((l) => l !== null).join('\n') + '\n'));
   for (const f of [out, notesPath]) { const m = mirror(f, style); if (m) log(`copied to ${m}`); }
   log(`done: ${out}`);
   return { slug, out, notes: notesPath, order, caption, tag };
+}
+
+// ---------- caption: written lines on a clip, each at its own time ----------
+// For footage where the captions carry the video (a skit, an AI clip, a quiet single take): no
+// transcription, no cuts. The lines live in a plain text file (format in tools/caption-script.mjs);
+// the cards are drawn by tools/caption_cards.py so emoji come out in color.
+const SERIF_FONTS = ['C:/Windows/Fonts/georgiab.ttf', '/System/Library/Fonts/Supplemental/Georgia Bold.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf'];
+function captionVideo(target) {
+  // A slug of an earlier caption project works too: `caption ka-vogue --final`.
+  const prevPath = join(projects, target, 'caption.json');
+  const prev = !existsSync(resolve(target)) && existsSync(prevPath) ? JSON.parse(readFileSync(prevPath, 'utf8')) : null;
+  const source = prev ? prev.source : resolve(target);
+  if (!existsSync(source)) die(prev ? `the video for ${target} is gone: ${source}` : `not found: ${source}`);
+  const slug = opt.slug || prev?.slug || parse(source).name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'captioned';
+  const dir = join(projects, slug);
+  mkdirSync(join(dir, 'assets'), { recursive: true });
+  // The lines: --lines, or <video>.captions.txt beside the video, or the copy kept in the project.
+  const kept = join(dir, 'captions.txt');
+  const beside = source.replace(/\.[^.]+$/, '.captions.txt');
+  const scriptPath = opt.lines ? resolve(opt.lines) : existsSync(beside) ? beside : existsSync(kept) ? kept : null;
+  if (!scriptPath || !existsSync(scriptPath)) die(`no caption lines. Write them in ${beside} (or pass --lines <file>), one per line with a time first:\n  0-1.3  [title] KA-VOGUE,\n  1.3    ang laki ng next / water bill mo.\n  2.9    I don't care. 🙂`);
+  const text = readFileSync(scriptPath, 'utf8');
+  if (resolve(scriptPath) !== resolve(kept)) writeFileSync(kept, text);
+
+  const info = probe(source);
+  const stop = (s) => { if (s.problems.length) die(`${basename(scriptPath)} has ${s.problems.length} problem${s.problems.length > 1 ? 's' : ''}:\n  ${s.problems.join('\n  ')}`); };
+  // First reading: which parts to keep and which music. Then the beat, the parts on it, and the
+  // captions on the joined timeline.
+  const first = parseCaptionScript(text, info.duration);
+  stop(first);
+  let grid = null, beatFrom = null;
+  if (first.beat) {
+    try {
+      if (first.beat.kind === 'bpm') { grid = gridFromBpm(first.beat.bpm, info.duration); beatFrom = `${first.beat.bpm} BPM as written`; }
+      else {
+        const f = first.beat.kind === 'own' ? source : [resolve(dirname(scriptPath), first.beat.file), resolve(dirname(source), first.beat.file), join(root, 'my-sounds', first.beat.file), resolve(first.beat.file)].find((p) => existsSync(p));
+        if (!f) die(`beat: cannot find ${first.beat.file} (looked beside the captions file, beside the video, and in my-sounds/)`);
+        grid = detectBeats(f); beatFrom = basename(f);
+      }
+    } catch (e) { die(`beat: ${e.message}`); }
+    if (grid.confidence !== null && grid.confidence < 4) { log(`beat: no clear beat in ${beatFrom} (confidence ${grid.confidence}); cuts and captions stay where you put them`); grid = null; }
+    else log(`beat: ${grid.bpm} BPM from ${beatFrom}, a beat every ${grid.period.toFixed(3)} s`);
+  }
+  // The kept parts. With a beat, each starts and ends on it (a whole video is left as it is).
+  const cut = first.keep.length > 0, chosen = cut || Boolean(first.trim);
+  const pieces = snapPieces(cut ? first.keep : [{ start: first.trim?.start || 0, end: Math.min(info.duration, first.trim?.end ?? Infinity) }], chosen ? grid : null, info.duration);
+  const start = pieces[0].src0;
+  const duration = r3(pieces.at(-1).out1);
+  if (duration < 0.5) die(`the kept parts leave nothing of a ${info.duration.toFixed(1)} s video`);
+  // On the joined timeline the beat runs from 0 when the parts were put on it; otherwise it is the source's beat, shifted.
+  const outGrid = grid ? { period: grid.period, first: chosen ? 0 : (((grid.first - start) % grid.period) + grid.period) % grid.period } : null;
+  const script = parseCaptionScript(text, info.duration, { pieces, snap: outGrid ? (t) => snapToBeat(t, outGrid, 0.2) : null });
+  stop(script);
+  const moved = outGrid ? script.captions.filter((c) => Math.abs((c.start - outGrid.first) / outGrid.period - Math.round((c.start - outGrid.first) / outGrid.period)) < 0.02 && c.start > 0).length : 0;
+  const style = readStyle({ vertical: info.height > info.width, duration });
+  const { w: W, h: H } = info.height > info.width * 1.2 ? { w: 1080, h: 1920 } : info.width > info.height * 1.2 ? { w: 1920, h: 1080 } : stitchFrame(info.width, info.height);
+
+  // Where the face is, so the default spot is under the chin. Optional (OpenCV), measured once.
+  const facePath = join(dir, 'assets/face.json');
+  let face = null;
+  try {
+    if (!existsSync(facePath)) run('python', [join(root, 'tools/track_face.py'), source, facePath]);
+    face = JSON.parse(readFileSync(facePath, 'utf8')).summary || null;
+  } catch (e) { log(`face tracking skipped (${/No module named .cv2./.test(e.message) ? 'pip install opencv-python-headless to enable it' : e.message.split('\n').pop()})`); }
+
+  const size = Math.round(H > W ? W * 0.085 : H * 0.075);
+  const SCALE = { title: 1.5, big: 1.3, small: 0.75 };
+  const cards = script.captions.map((c, i) => ({
+    out: `assets/cap${String(i).padStart(2, '0')}.png`, lines: c.lines,
+    scale: c.tags.reduce((k, t) => k * (SCALE[t] || 1), 1), serif: c.tags.includes('serif'), color: c.tags.includes('title') ? style.accent : null,
+  }));
+  const tallest = Math.max(...cards.map((c) => c.lines.length * size * c.scale * 1.2));
+  const center = captionCenter(script.position, face, tallest / H, W > H);
+  // House rule: AI-made footage carries a tag on every frame (skip it when the clip already shows one).
+  const tag = opt.tag || script.tag || prev?.tag || null;
+  if (tag) cards.push({ out: 'assets/tag.png', lines: [tag], scale: 0.36, x: W - Math.round(W * 0.03), y: Math.round(H * 0.13), anchor: 'ne' });
+  writeFileSync(join(dir, 'assets/cards.json'), JSON.stringify({
+    W, H, centerY: Math.round(center * H), maxW: Math.round(W * 0.9), size, color: style.color, accent: style.accent,
+    font: join(fontsDir, 'Montserrat-ExtraBold.ttf'), serif: SERIF_FONTS.find((f) => existsSync(f)) || null, cards,
+  }, null, 2));
+  let placed;
+  try { placed = JSON.parse(run('python', [join(root, 'tools/caption_cards.py'), 'assets/cards.json'], { cwd: dir })); } catch (e) {
+    die(/No module named .PIL./.test(e.message) ? 'the caption cards need Pillow. Run: pip install pillow' : `could not draw the caption cards: ${e.message.split('\n').slice(-3).join(' ')}`);
+  }
+
+  // One part: seek to it. Several: cut each out of the source and join them, picture and sound.
+  const joined = pieces.length > 1;
+  const inputs = joined ? ['-i', source] : ['-ss', String(start), '-t', String(duration + 0.2), '-i', source], chain = [];
+  const base = joined ? '[cutv]' : '[0:v]';
+  if (joined) {
+    pieces.forEach((p, i) => chain.push(`[0:v]trim=start=${p.src0}:end=${p.src1},setpts=PTS-STARTPTS[kv${i}]`));
+    chain.push(`${pieces.map((_, i) => `[kv${i}]`).join('')}concat=n=${pieces.length}:v=1:a=0[cutv]`);
+    if (info.hasAudio && script.audio !== 'mute') {
+      pieces.forEach((p, i) => { const d = p.src1 - p.src0; chain.push(`[0:a]atrim=start=${p.src0}:end=${p.src1},asetpts=PTS-STARTPTS,afade=t=in:d=0.012,afade=t=out:st=${r3(Math.max(0, d - 0.015))}:d=0.015[ka${i}]`); });
+      chain.push(`${pieces.map((_, i) => `[ka${i}]`).join('')}concat=n=${pieces.length}:v=0:a=1[cuta]`);
+    }
+  }
+  if (script.zoom) {
+    // A very slow push-in so a static take never sits still. Drawn on a 2x copy so the move lands
+    // on half pixels instead of stepping, and held on the face so it grows in place.
+    const n = Math.round(duration * FPS), ax = face?.cx_median ?? 0.5, ay = face?.cy_median ?? 0.4;
+    chain.push(`${base}fps=${FPS},scale=${2 * W}:${2 * H}:force_original_aspect_ratio=increase:flags=lanczos,crop=${2 * W}:${2 * H},setsar=1,zoompan=z='1+0.06*on/${Math.max(1, n - 1)}':x='(iw-iw/zoom)*${ax}':y='(ih-ih/zoom)*${ay}':d=1:s=${W}x${H}:fps=${FPS},format=yuv420p[b0]`);
+  } else chain.push(`${base}scale=${W}:${H}:force_original_aspect_ratio=increase:flags=lanczos,crop=${W}:${H},setsar=1,fps=${FPS},format=yuv420p[b0]`);
+  placed.forEach((p, j) => {
+    inputs.push('-i', p.file);
+    const c = script.captions[j]; // the tag, placed last, has no caption and shows on every frame
+    chain.push(`[b${j}][${j + 1}:v]overlay=${p.x}:${p.y}${c ? `:enable='gte(t,${c.start})*lt(t,${c.end})'` : ''}[b${j + 1}]`);
+  });
+  const keepAudio = info.hasAudio && script.audio !== 'mute';
+  if (!keepAudio) inputs.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
+  writeFileSync(join(dir, 'assets/caption.filter'), chain.join(';\n'));
+  const final = !!opt.final;
+  const outName = final ? `${slug}-final.mp4` : `${slug}-v${nextVersion(slug, '', style)}.mp4`;
+  const rendered = join(dir, outName);
+  const enc = final ? ['-preset', 'medium', '-crf', opt.quality === 'high' ? '16' : '18'] : ['-preset', 'veryfast', '-crf', '21'];
+  memoryCheck();
+  log(`captioning ${basename(source)}: ${script.captions.length} lines on ${duration} s${joined ? ` (${pieces.length} parts of ${info.duration.toFixed(1)} s)` : ''}, ${W}x${H}`);
+  const started = Date.now();
+  ff([...inputs, '-/filter_complex', 'assets/caption.filter', '-map', `[b${placed.length}]`, '-map', keepAudio ? (joined ? '[cuta]' : '0:a:0') : `${placed.length + 1}:a`, '-t', String(duration),
+    '-c:v', 'libx264', ...enc, ...(lowMemoryMachine() ? ['-threads', '2'] : []), '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-movflags', '+faststart', outName], dir);
+  const took = Math.round((Date.now() - started) / 100) / 10;
+  // One frame from the middle of every caption, so each line can be checked against its shot.
+  const picks = script.captions.map((c) => Math.round(((c.start + c.end) / 2) * FPS)).filter((n, i, a) => a.length <= 48 || i % Math.ceil(a.length / 48) === 0);
+  const cols = Math.min(8, picks.length);
+  try { ff(['-i', outName, '-vf', `select='${picks.map((n) => `eq(n\\,${n})`).join('+')}',scale=${H > W ? 270 : 480}:-2,tile=${cols}x${Math.ceil(picks.length / cols)}`, '-fps_mode', 'vfr', '-frames:v', '1', '-update', '1', 'assets/review-shots.png'], dir); } catch (e) { log(`review sheet skipped: ${e.message.split('\n')[0]}`); }
+
+  // Where each card sits (inside its padding), for the draft check.
+  const boxes = placed.map((p, j) => { const c = script.captions[j]; return { kind: c ? 'caption' : 'tag', text: c ? c.lines.join(' ') : tag, start: c ? c.start : 0, end: c ? c.end : duration, x0: p.x + 12, y0: p.y + 12, x1: p.x + p.w - 12, y1: p.y + p.h - 12 - Math.round(p.size * 0.25) }; });
+  const check = draftCheck(rendered, { boxes, work: join(dir, 'assets') });
+  const out = deliver(outName, style, (p) => copyFileSync(rendered, p));
+  const shown = script.captions.map((c) => c.lines.join(' ').replace(/\*/g, ''));
+  const post = final ? makePost({ slug, style, dir, video: rendered, clean: source, range: (() => { const p = pieces.slice().sort((x, y) => (y.src1 - y.src0) - (x.src1 - x.src0))[0]; return [p.src0, p.src1]; })(), title: (script.captions.find((c) => c.tags.includes('title')) || script.captions[0]).lines,
+    words: shown.flatMap((t) => t.split(/\s+/)).filter(Boolean).map((text) => ({ text })), onScreen: shown, tag, check }) : null;
+  rmSync(rendered, { force: true }); // one copy only: the laptop is short on disk
+  rmSync(join(dir, 'assets/caption.filter'), { force: true });
+  writeFileSync(join(dir, 'caption.json'), JSON.stringify({ slug, source, lines: 'captions.txt', trim: joined ? null : { start, end: r3(start + duration) }, pieces, beat: grid ? { bpm: grid.bpm, period: grid.period, first: grid.first, confidence: grid.confidence, from: beatFrom } : null, position: script.position, center: r3(center), tag, frame: `${W}x${H}`, duration, captions: script.captions, boxes, check: check ? { ...check.verdict, findings: check.findings } : null }, null, 2) + '\n');
+  const notesPath = deliver(`${slug}-notes.md`, style, (p) => writeFileSync(p, [
+    `# ${slug}`, '',
+    `${final ? 'Final' : 'Draft'}: ${basename(out)} (${W}x${H}, ${duration} s, H.264/AAC, rendered in ${took} s)`,
+    `Source: ${source}${joined ? `, ${pieces.length} parts of it joined: ${pieces.map((p) => `${p.src0}-${p.src1}`).join(', ')} s` : chosen ? `, ${pieces[0].src0}-${pieces[0].src1} s of it` : ''}`,
+    `Lines: fable/video-projects/${slug}/captions.txt (edit it, then \`node fable.mjs caption ${slug}\`)`, '',
+    '## What Fable did', '',
+    `- Put ${script.captions.length} written captions on the clip, each at its own time. ${joined ? `Cut down to ${pieces.length} parts (${duration} s of ${info.duration.toFixed(1)} s), joined with hard cuts; no transcription, no speed changes.` : 'No cuts, no transcription, no speed changes.'}`,
+    ...script.captions.map((c) => `  - ${fmt(c.start)}-${fmt(c.end)}: "${c.lines.join(' / ')}"${c.tags.length ? ` [${c.tags.join(', ')}]` : ''}`),
+    `- Captions centered at ${Math.round(center * 100)}% of the height${script.position ? ` (position: ${script.position})` : face ? `, under the chin (face measured: chin at ${Math.round(face.chin_p90 * 100)}%)` : ' (no face data; lower-middle)'}, inside the band the apps leave free.`,
+    script.zoom ? '- A very slow push-in (6%) over the whole clip, held on the face.' : null,
+    grid ? `- Cut to the beat: ${grid.bpm} BPM from ${beatFrom}.${chosen ? ` Every kept part starts and ends on a beat (${pieces.map((p) => p.beats).join(', ')} beats), so the cuts land on it when the song starts with the video.` : ''} ${moved} of ${script.captions.length} captions start on a beat.` : first.beat ? '- No clear beat was found in the music named, so nothing was moved.' : null,
+    `- Sound: ${keepAudio ? (joined ? "the clip's own audio, cut with the picture" : "the clip's own audio, untouched") : 'silent track (add the sound in the app)'}.`,
+    tag ? `- House rule: "${tag}" tag top right on every frame.` : '- No AI tag added (pass --tag AI-generated, or a "tag:" line, if the footage is AI-made and does not already show one).',
+    '- Nothing left the computer.', '',
+    ...(script.warnings.length ? ['## Look at these', '', ...script.warnings.map((w) => `- ${w}`), ''] : []),
+    ...(post ? post.lines : []),
+    ...(check ? check.lines : []),
+    '## Check', '',
+    `- fable/video-projects/${slug}/assets/review-shots.png: one frame per caption, to check each line against its shot.`,
+    final ? null : `- Approved? \`node fable.mjs caption ${slug} --final\` writes ${slug}-final.mp4.`,
+  ].filter((l) => l !== null).join('\n') + '\n'));
+  for (const f of [out, notesPath]) { const m = mirror(f, style); if (m) log(`copied to ${m}`); }
+  for (const w of script.warnings) log(`look: ${w}`);
+  log(`done: ${out}`);
+  log(`notes: ${notesPath}`);
+  return { slug, out, notes: notesPath, captions: script.captions, warnings: script.warnings };
+}
+
+// ---------- clips: the shorts inside a long recording ----------
+// A live or a podcast is never normalized or copied whole: only its sound is read (for the words),
+// candidates are chosen from the transcript, and just the stretches that were picked are cut out,
+// into inbox/, where each one is an ordinary short for `edit`.
+const stamp = (t) => `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+async function clipsCommand(target) {
+  const prevPath = join(projects, target, 'clips.json');
+  const prev = !existsSync(resolve(target)) && existsSync(prevPath) ? JSON.parse(readFileSync(prevPath, 'utf8')) : null;
+  const source = prev ? prev.source : resolve(target);
+  if (!existsSync(source)) die(prev ? `the recording for ${target} is gone: ${source}` : `not found: ${source}`);
+  const slug = opt.slug || prev?.slug || parse(source).name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'recording';
+  const dir = join(projects, slug), clipsPath = join(dir, 'clips.json');
+  mkdirSync(join(dir, 'assets'), { recursive: true });
+  const style = readStyle();
+  const info = probe(source);
+  if (!info.hasAudio) die(`${basename(source)} has no sound, so there are no words to choose clips from`);
+
+  // The words. Only a small sound-only copy is made, and it is removed once the transcript exists.
+  const transcriptPath = join(dir, 'assets/audio.json');
+  if (!existsSync(transcriptPath)) {
+    const audio = join(dir, 'assets/audio.m4a');
+    log(`reading the sound of ${basename(source)} (${(info.duration / 60).toFixed(1)} min)`);
+    ff(['-i', source, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'aac', '-b:a', '48k', audio]);
+    try { process.loadEnvFile(join(root, '.env')); } catch {}
+    const names = knownNames(), base = [join(root, 'tools/transcribe.mjs'), audio, ...(names.length ? ['--prompt', names.join(', ')] : []), ...(opt.chunk ? ['--chunk', opt.chunk] : [])];
+    const tries = process.env.GROQ_API_KEY && style.privacy !== 'local' ? [[], ['--local']] : [['--local']];
+    let done = false, last = '';
+    for (const extra of tries) {
+      log(`transcribing ${extra.length ? 'on this computer' : 'with Groq'}${info.duration > 1200 ? ' in pieces (a long recording takes a few minutes)' : ''}`);
+      try { run('node', [...base, ...extra]); done = true; break; } catch (e) { last = e.message; log(`that did not work: ${e.message.split('\n').filter(Boolean).pop()}`); }
+    }
+    if (!done) die(`no transcript, so no clips. ${last.split('\n').filter(Boolean).pop() || ''} Pieces already transcribed are kept; run this again to continue.`);
+    rmSync(audio, { force: true });
+  }
+  const words = (JSON.parse(readFileSync(transcriptPath, 'utf8')).words || []).filter((w) => w.text && w.end >= w.start).sort((a, b) => a.start - b.start);
+  if (!words.length) die('the transcript has no words');
+
+  if (opt.cut === undefined) {
+    const options = { count: Number(opt.count) || prev?.options?.count || 6, min: Number(opt.min) || prev?.options?.min || 20, max: Number(opt.max) || prev?.options?.max || 75 };
+    const found = findClips(words, options).sort((a, b) => a.start - b.start).map((c, i) => ({ n: i + 1, name: clipName(c), ...c }));
+    if (!found.length) die(`no stretch of ${options.min}-${options.max} s stands on its own in this recording. Try a wider range: --min 15 --max 120`);
+    writeFileSync(clipsPath, JSON.stringify({ slug, source, duration: info.duration, options, _help: 'Each clip is cut from start to end (seconds in the recording). Move an edge, rename, delete one, or add your own { "n": 9, "name": "my-clip", "start": 100, "end": 140 }, then: node fable.mjs clips ' + slug + ' --cut 1,3', clips: found }, null, 2) + '\n');
+    const by = [...found].sort((a, b) => b.score - a.score);
+    const sheet = [
+      `# ${slug}: ${found.length} clips in ${(info.duration / 60).toFixed(1)} minutes`, '',
+      `Recording: ${source}`,
+      `Chosen from the transcript (${words.length} words): stretches of ${options.min}-${options.max} s that open on a line needing no context, stay on one subject, and end on a finished thought. Nothing is cut yet.`,
+      `Strongest first: ${by.map((c) => c.n).join(', ')}.`, '',
+      ...found.flatMap((c) => [
+        `## ${c.n}. ${stamp(c.start)}-${stamp(c.end)} (${Math.round(c.duration)} s): ${c.topic.join(', ') || c.name}`, '',
+        `- Opens: "${c.opening}"`, `- Closes: "${c.closing}"`, `- Why: ${c.why.join('; ') || 'the best stretch left'}.`, '',
+        c.text, '',
+      ]),
+      '## Next', '',
+      `- Cut the ones you want: \`node fable.mjs clips ${slug} --cut 1,3\` (or \`--cut all\`). Each lands in inbox/ as its own video; add \`--edit\` to edit them straight away.`,
+      `- Move an edge or add your own clip first: edit fable/video-projects/${slug}/clips.json (start and end are seconds in the recording).`,
+      `- More, shorter or longer: \`node fable.mjs clips ${slug} --count 10 --min 15 --max 90\`.`, '',
+    ].join('\n');
+    const out = deliver(`${slug}-clips.md`, style, (p) => writeFileSync(p, sheet));
+    mirror(out, style);
+    for (const c of found) console.log(`${String(c.n).padStart(2)}. ${stamp(c.start)}-${stamp(c.end)} ${String(Math.round(c.duration)).padStart(3)} s  "${c.opening.slice(0, 70)}"`);
+    log(`strongest first: ${by.map((c) => c.n).join(', ')}`);
+    log(`list: ${out}`);
+    log(`cut the ones you want: node fable.mjs clips ${slug} --cut 1,3`);
+    return;
+  }
+
+  // Cut the chosen ones out of the recording, exactly, into inbox/.
+  if (!prev?.clips?.length) die(`no clip list for ${slug} yet. First: node fable.mjs clips "${source}"`);
+  const want = /^all$/i.test(opt.cut) ? prev.clips.map((c) => c.n) : opt.cut.split(/[\s,]+/).filter(Boolean).map(Number);
+  const chosen = want.map((n) => prev.clips.find((c) => c.n === n) || die(`there is no clip ${n} in fable/video-projects/${slug}/clips.json (it has ${prev.clips.map((c) => c.n).join(', ')})`));
+  mkdirSync(inbox, { recursive: true });
+  diskCheck();
+  const made = [];
+  for (const c of chosen) {
+    // A breath of room on each side: the edit trims dead air itself, and never starts inside a word.
+    const a = Math.max(0, c.start - 0.25), b = Math.min(info.duration, c.end + 0.4);
+    if (!(b - a >= 1)) die(`clip ${c.n}: start ${c.start} and end ${c.end} do not make a clip`);
+    const file = join(inbox, `${slug}-clip-${String(c.n).padStart(2, '0')}-${String(c.name || 'clip').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'clip'}.mp4`);
+    ff(['-ss', String(r3(a)), '-i', source, '-t', String(r3(b - a)), '-map', '0:v:0', '-map', '0:a:0', '-c:v', 'libx264', '-preset', 'fast', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', file]);
+    log(`clip ${c.n}: ${stamp(c.start)}-${stamp(c.end)} -> inbox/${basename(file)}`);
+    made.push(file);
+  }
+  if (!opt.edit) return log(`${made.length} clip${made.length > 1 ? 's' : ''} in inbox/. Edit one with: node fable.mjs edit "inbox/${basename(made[0])}" (or add --edit to do them all now)`);
+  for (const file of made) await edit(file);
 }
 
 function watch() {
@@ -1310,7 +1799,7 @@ function watch() {
   const save = () => writeFileSync(statePath, JSON.stringify(state, null, 2));
   const every = Math.max(2, Number(opt.every) || 5) * 1000;
   const seen = new Map();
-  log(`watching ${inbox} every ${every / 1000}s. Drop a video in; drafts land in outbox/. Ctrl+C to stop.`);
+  log(`watching ${inbox} every ${every / 1000}s. Drop a video in; drafts land in ${readStyle().saveTo || 'outbox/'}. Ctrl+C to stop.`);
   let busy = false;
   const tick = async () => {
     if (busy) return;
@@ -1333,7 +1822,7 @@ function watch() {
         state.done[key] = { slug, outputs, at: new Date().toISOString() };
       } catch (e) {
         state.done[key] = { error: e.message, at: new Date().toISOString() };
-        writeFileSync(join(outbox, `${parse(name).name}-error.md`), `# Fable could not edit ${name}\n\n${e.message}\n\nFix the cause and drop the file in again (or touch it) to retry.\n`);
+        deliver(`${parse(name).name}-error.md`, readStyle(), (f) => writeFileSync(f, `# Fable could not edit ${name}\n\n${e.message}\n\nFix the cause and drop the file in again (or touch it) to retry.\n`));
         console.error(`[fable] ${name}: ${e.message}`);
       }
       save();
@@ -1347,11 +1836,68 @@ function watch() {
 function status() {
   const list = existsSync(projects) ? readdirSync(projects).filter((d) => existsSync(join(projects, d, 'edit.json'))) : [];
   if (!list.length) return log('no Fable projects yet. Try: node fable.mjs edit inbox/<video>');
+  const dirs = outboxes(readStyle());
   for (const slug of list) {
     const e = JSON.parse(readFileSync(join(projects, slug, 'edit.json'), 'utf8'));
-    const outs = existsSync(outbox) ? readdirSync(outbox).filter((f) => f.startsWith(slug) && f.endsWith('.mp4')) : [];
+    const outs = dirs.flatMap((d) => readdirSync(d)).filter((f) => f.startsWith(slug) && f.endsWith('.mp4'));
     console.log(`${slug}: ${e.source.duration.toFixed(1)}s source, ${e.segments.length} pieces, ${e.suggestions?.length || 0} suggestions, outbox: ${outs.join(', ') || 'none'}`);
   }
+}
+
+// ---------- clean: give the disk back ----------
+// Finished projects (a final is in an outbox) and projects idle for --days give back everything a
+// rebuild writes again, plus the working copy while the original video still exists. Projects in
+// use, hand-built projects, originals in inbox/, and everything in the outbox are never touched.
+// Prints the report and deletes nothing unless --apply is given.
+function cleanDisk() {
+  const style = readStyle();
+  const delivered = new Set(outboxes(style).flatMap((d) => readdirSync(d)));
+  const days = Math.max(0, Number(opt.days) || 0), now = Date.now();
+  const walk = (dir, rel = '') => readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = join(dir, e.name), r = rel ? `${rel}/${e.name}` : e.name;
+    if (e.isDirectory()) return walk(p, r);
+    try { const st = statSync(p); return [{ path: r, size: st.size, mtime: st.mtimeMs }]; } catch { return []; }
+  });
+  const rows = [];
+  let total = 0, freed = 0;
+  for (const slug of existsSync(projects) ? readdirSync(projects) : []) {
+    const dir = join(projects, slug);
+    if (!statSync(dir).isDirectory() || (target && slug !== target)) continue; // `clean <slug>` looks at one project
+    const files = walk(dir), size = files.reduce((a, f) => a + f.size, 0);
+    total += size;
+    const kind = projectKind(readdirSync(dir));
+    const idle = files.length ? (now - Math.max(...files.map((f) => f.mtime))) / 86400000 : Infinity;
+    const done = delivered.has(`${slug}-final.mp4`) || delivered.has(`${slug}-horizontal-final.mp4`);
+    const settled = done || idle >= days;
+    let sourceExists = false;
+    if (kind === 'edit') { try { sourceExists = existsSync(JSON.parse(readFileSync(join(dir, 'edit.json'), 'utf8')).source?.file || ''); } catch {} }
+    const plan = settled || opt.all ? cleanTargets(files, { kind, delivered, sourceExists, settled }) : { remove: [], notes: [`in use (changed ${idle < 1 ? 'today' : `${Math.floor(idle)} day${Math.floor(idle) === 1 ? '' : 's'} ago`}); --all includes it`] };
+    const gain = plan.remove.reduce((a, f) => a + f.size, 0);
+    freed += gain;
+    rows.push({ slug, dir, size, gain, plan, state: done ? 'final' : kind === 'hand' ? 'hand-built' : `idle ${Math.floor(idle)}d` });
+  }
+  // The browser renderer's leftovers in the temp folder go too; nothing reads them twice.
+  const temps = readdirSync(tmpdir()).filter((d) => /^hyperframes-(extract-cache|kit-test|render)/.test(d)).map((d) => join(tmpdir(), d));
+  const tempSize = temps.reduce((a, d) => { try { return a + (statSync(d).isDirectory() ? walk(d).reduce((x, f) => x + f.size, 0) : statSync(d).size); } catch { return a; } }, 0);
+  freed += tempSize;
+
+  rows.sort((a, b) => b.gain - a.gain || b.size - a.size);
+  const before = diskFree();
+  console.log(`Fable projects: ${mb(total)} in ${rows.length} folders. Disk free: ${before === null ? 'unknown' : mb(before)}.\n`);
+  for (const r of rows) {
+    if (!r.gain && !opt.all && r.size < 20 * 1024 ** 2) continue; // small and nothing to give: not worth a line
+    console.log(`${r.gain ? `frees ${mb(r.gain).padStart(7)}` : '      nothing'}  of ${mb(r.size).padStart(7)}  ${r.slug} (${r.state})${r.plan.notes.length ? `: ${r.plan.notes.join('; ')}` : ''}`);
+  }
+  if (tempSize) console.log(`frees ${mb(tempSize).padStart(7)}  browser renderer leftovers in the temp folder`);
+  const dirSize = (d) => existsSync(d) ? walk(d).reduce((a, f) => a + f.size, 0) : 0;
+  console.log(`\nNot touched, yours to decide: inbox/ originals ${mb(dirSize(inbox))}, local outbox/ ${mb(dirSize(outbox))}.`);
+  if (!freed) return log('nothing to clean right now');
+  if (!opt.apply) return log(`this would free ${mb(freed)}. Nothing was deleted. To do it: node fable.mjs clean --apply`);
+  let gone = 0, failed = 0;
+  for (const r of rows) for (const f of r.plan.remove) { try { rmSync(join(r.dir, f.path), { force: true }); gone += f.size; } catch { failed++; } }
+  for (const d of temps) { try { rmSync(d, { recursive: true, force: true }); } catch { failed++; } }
+  const after = diskFree();
+  log(`cleaned: ${mb(gone + tempSize)} given back${failed ? ` (${failed} files were in use and stayed)` : ''}. Disk free: ${after === null ? 'unknown' : mb(after)}. Every project still rebuilds: node fable.mjs rebuild <slug>`);
 }
 
 export { planCuts, timeline, buildCaptions, hookCandidates, chooseHook, hookGate, insideSilence, untranscribed, layoutFor, readStyle, ruleApplies };
@@ -1363,10 +1909,33 @@ if (isMain) {
     case 'rebuild': if (!target) die('usage: node fable.mjs rebuild <slug>'); await rebuild(target); break;
     case 'final': if (!target) die('usage: node fable.mjs final <slug>'); await rebuild(target, true); break;
     case 'stitch': if (!target) die('usage: node fable.mjs stitch <folder>'); stitch(target); break;
+    case 'caption': if (!target) die('usage: node fable.mjs caption <video|slug> [--lines captions.txt]'); captionVideo(target); break;
     case 'watch': watch(); break;
     case 'status': status(); break;
+    case 'rules': console.log(rulesReport(loadStyle()).join('\n')); break;
+    case 'clips': if (!target) die('usage: node fable.mjs clips <long video|slug> [--cut 1,3]'); await clipsCommand(target); break;
+    case 'beats': {
+      if (!target) die('usage: node fable.mjs beats <song or video>');
+      try {
+        const g = detectBeats(resolve(target));
+        log(`${basename(target)}: ${g.bpm} BPM, a beat every ${g.period.toFixed(3)} s, first at ${g.first.toFixed(3)} s, ${g.beats.length} beats in ${g.duration.toFixed(1)} s`);
+        log(g.confidence >= 4 ? `clear beat (confidence ${g.confidence})` : `no clear beat (confidence ${g.confidence}; under 4 means the tempo is a guess): this is speech, ambience, or music without a steady pulse`);
+        console.log(g.beats.map((b) => b.toFixed(2)).join(' '));
+      } catch (e) { die(e.message); }
+      break;
+    }
+    case 'post': if (!target) die('usage: node fable.mjs post <slug|video.mp4>'); postCommand(target); break;
+    case 'check': if (!target) die('usage: node fable.mjs check <slug|video.mp4>'); checkCommand(target); break;
+    case 'clean': cleanDisk(); break;
+    case 'review': {
+      if (!target) die('usage: node fable.mjs review <slug|draft.mp4> [--dry-run]');
+      try { process.loadEnvFile(join(root, '.env')); } catch {}
+      const { review } = await import('./tools/review.mjs');
+      try { await review(target, { root, readStyle, mirror, deliver, outboxes, model: opt.model, dryRun: opt['dry-run'], log }); } catch (e) { die(e.message); }
+      break;
+    }
     default:
-      console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 14).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+      console.log(readFileSync(fileURLToPath(import.meta.url), 'utf8').split('\n').slice(1, 25).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
       process.exit(command ? 1 : 0);
   }
 }

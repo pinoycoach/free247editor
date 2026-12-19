@@ -14,10 +14,11 @@ editing or coding terms. Run every command from the repo root unless a step says
 | Path | What it is |
 | --- | --- |
 | `setup.mjs` | One-time setup. Safe to re-run. |
-| `fable.mjs` | The autopilot: `edit`, `rebuild`, `final`, `watch`, `status`. |
+| `fable.mjs` | The autopilot: `edit`, `rebuild`, `final`, `stitch`, `caption`, `clips`, `beats`, `post`, `check`, `watch`, `status`, `rules`, `clean`, `review`. |
 | `tools/transcribe.mjs` | Free word-level transcription (Groq, or `--local` faster-whisper). |
+| `tools/review.mjs` | Opt-in draft review by Gemini (`node fable.mjs review <slug>`). |
 | `inbox/` | Raw videos the user wants edited. |
-| `outbox/` | Every draft and final, named `<slug>-v1.mp4`, `<slug>-final.mp4`, plus `<slug>-notes.md`. |
+| `outbox/` | Every draft and final, named `<slug>-v1.mp4`, `<slug>-final.mp4`, plus `<slug>-notes.md`; with a final, `<slug>-cover.jpg` and `<slug>-post.txt`. |
 | `my-style.md` | The user's style, written during style setup. |
 | `my-rules.md` | Lasting rules learned from the user's notes. |
 | `my-sounds/` | Music and sound effects the user supplies. |
@@ -91,10 +92,17 @@ Cover:
   Pexels. Get it the same way as the Groq key, into `PIXABAY_API_KEY=` in `.env`.
 
 Write `my-style.md` as short plain bullets, one per choice, in the user's words where they
-gave them. The autopilot reads these lines by keyword, so keep the choice words in them
-(for example "Captions: word by word", "Caption position: upper third", "Pace: tight",
-"Sound: light sound effects", a hex color like `#ff3366` where a color was chosen). If a
-video is already in `inbox/`, run the autopilot on it right away as the sample.
+gave them. The autopilot reads each line by its label, the words before the colon, so start
+every line with one and put the choice right after it (for example "Captions: word by word",
+"Caption position: upper third", "Pace: tight", "Sound: light sound effects", a color as a name
+or a hex like `#ff3366`). Explanation can follow the choice: the first choice word wins and
+anything in (brackets) is ignored. Then run `node fable.mjs rules` and check every line was read
+as you meant. If a video is already in `inbox/`, run the autopilot on it right away as the sample.
+
+Labels Fable reads: Format, Captions, Caption position, Caption color, Accent, Caption size,
+Hook, Pace, Graphics, Color, Sound, Voice, B-roll, Font, Retakes, Stutters, Privacy, Names,
+Hashtags, Save to, Copy to. A line with any other label ("Benta-serye: ...") is a note for you,
+the agent: the autopilot ignores it whatever words it contains, and `rules` lists it as not used.
 
 ## Editing: "edit this", "edit mo to", a dropped video, or a new file in inbox/
 
@@ -137,6 +145,9 @@ API). The default is to use none of them.
 5. Open the draft. Tell the user in 3 to 5 short bullets what you did (the notes file has the
    numbers), list anything the autopilot left in for them to decide, then ask for notes.
 
+For a narrated collage ("make it like Vox", "add pizzazz", a history or how-to story), follow
+`.agents/skills/vox-explainer/SKILL.md`.
+
 ## Finished clips to join: a folder of AI clips, a brief, "stitch these"
 
 When the source is several finished clips (a Higgsfield or Kling short, takes meant to play as
@@ -150,6 +161,134 @@ outputs in the folder (`*_final.mp4`, `*-v2.mp4`). Look at `assets/review-shots.
 project to check order and placement. On approval, `--final`. A brief may ask for the video to
 be saved back to its folder; that is an upload, so ask first, then copy it there.
 
+**Commentary stitch** (a news clip plus a meme, "make a point in the caption", "use Cashie
+instead of the human"): the recipe is `recipes/meme-stitch/build.py` and
+`build2.py` (approved 2026-11-27; other formats are in `recipes/README.md`). The point lives in the captions (Taglish,
+emojis), written with `caption` on the joined video. Find the meme's human shots with ffmpeg
+`select='gt(scene,0.25)'`, check the borderline frames, and lay slow zooms of the user's pet
+photo over them (free; AI video only after a yes). Show the speaker for at most 4 s, on the line
+that says the thing; their full speech (an mp3 of the same clip) runs under the rest as the bed,
+the meme's music low under it. A 16:9 clip goes vertical over a blurred fill. The AI tag goes on
+the AI shots only, never on the pet. Cover: a pet frame (`post --cover-at`). Say once that news
+and meme footage may be muted or flagged.
+
+## Motion: punch-ins, number callouts, step labels
+
+The style line "Graphics:" decides this, and the fast renderer draws it in the same pass as the
+captions (seconds, no Chrome). `minimal` adds nothing, `some` keeps it sparse, `heavy` allows more.
+
+- Punch-ins: a 10% zoom on the lines that carry weight (a short punchy sentence, a number, a
+  question, or simply after ten seconds without one), held for the sentence. A hard cut when the
+  edge sits on a cut, a four-frame ease otherwise. The zoom is held on the edge of the face
+  nearest the captions, so the text never ends up on the forehead or chin. Never during the hook.
+- Number callouts: a figure said with its unit ("24 days", "7.2 trillion pesos") shows as one
+  bigger caption in the accent color in place of its separate words, with a soft pop. Dates and
+  years are left alone. Word-by-word captions only.
+- Step labels: when the speaker counts a list ("rule number one... rule number two", "una...
+  pangalawa"), each step gets a small accent pill in the hook card's slot. One stray "first" is
+  not a list and gets nothing.
+
+Everything is planned from the words on every build, so it follows the cut; the notes list each
+punch-in and card. Check them on the draft: a zoom on a line that does not deserve it is worse
+than none. To change them, copy `"motion"` from `assets/plan.json` into `edit.json` and delete or
+retime an entry (times are on the cut timeline), or set `"motion": false`; for more or fewer,
+`"style": {"graphics": "heavy"}` or `"minimal"`. Projects made before motion existed keep their
+look on rebuild and final; `"motion": true` in their `edit.json` opts one in. The browser
+renderer does not draw these (it has its own push-in). App mockups and custom cards are still
+hand work in `index.html` (step 4 above).
+
+## Written captions on a clip: "caption this", a skit, an AI clip, a quiet take
+
+When the captions carry the video and the words are written, not spoken (a funny line per pose,
+a selling skit, a silent or music-only clip), do not run `edit` and do not hand-build a script.
+Watch the footage first (a contact sheet at 2 fps shows each pose and its time), then write the
+lines in `<video name>.captions.txt` beside the video, one per line with a time first:
+
+```
+position: lower          (optional: upper | middle | lower | 0..1; default is under the face)
+trim: 5-20.6             (optional: use only this part; caption times count from its start)
+tag: AI-generated        (optional: only when the clip does not already show a tag)
+audio: mute              (optional: default keeps the clip's own sound)
+zoom: slow               (optional: a very slow push-in, for a static single take)
+keep: 0-2.1, 6.9-8, 20.6-23   (optional: a tighter cut, only these parts of the source, joined)
+beat: song.mp3           (optional: the music it goes out with; see "Music and the beat")
+
+0-1.3   [title] [serif] KA-VOGUE,
+1.3     ang laki ng next / water bill mo.
+2.9     [big] I don't care. 🙂
+6.9     *Nasaan?* 👀
+```
+
+A line with no end time holds until the next one. ` / ` breaks a line by hand; long lines are
+balanced on their own. `*stars*` draw a word in the accent color. Tags: `[title]` (bigger, accent
+color), `[big]`, `[small]`, `[serif]`. Emoji come out in color. Then run
+`node fable.mjs caption "<video>"` (add `--slug name` for a clean name). It measures the face so
+the text sits under the chin, renders in seconds, writes `<slug>-vN.mp4` and notes, and warns
+about lines that are too fast to read. Look at `assets/review-shots.png` in the project (one
+frame per caption) and fix what covers a face or a hand. To change a line, edit
+`fable/video-projects/<slug>/captions.txt` and run `node fable.mjs caption <slug>`; on approval
+add `--final`. Time each line to what the body or the shot is doing; that is where the joke lands.
+Needs Python with Pillow (`pip install pillow`).
+
+## Long recordings: a live, a podcast, "find the clips", "make reels from this"
+
+Do not run `edit` on a long recording: it would copy the whole thing and make one long video.
+Run `node fable.mjs clips "<recording>"` instead. It reads only the sound, transcribes it (in
+20-minute pieces when it is long, each split in a pause; a run that hits Groq's free limit keeps
+what is done and continues when you run it again), and lists the stretches that would stand on
+their own as shorts: `outbox/<slug>-clips.md`, with each clip's time, opening and closing line,
+why it was picked, and its full text. Nothing is cut yet. `--count 10 --min 15 --max 90` changes
+how many and how long (default: 6 clips of 20 to 75 seconds).
+
+The list is a first pass by rule, not a verdict: a clip opens on a line that needs no context
+(a question, a claim, a number; never "And so..." or the greeting), stays on one subject, and
+ends on a finished thought before a pause. Read it as an editor. Check each ending for a cut-off
+punchline and each opening for a missing setup, look for a strong stretch it missed, and fix the
+times or add your own entry in `fable/video-projects/<slug>/clips.json` (seconds in the
+recording). Tell the user which ones you would post and why, in their language.
+
+Then `node fable.mjs clips <slug> --cut 1,3` (or `--cut all`) cuts the chosen ones out into
+`inbox/` as ordinary videos, and `--edit` edits each one right away: cuts, captions, motion,
+draft check, exactly like any short. Keep the recording where it is until the clips are final;
+the clips in `inbox/` are the originals their projects rebuild from.
+
+Any transcript now recovers its own punctuation: when the model stops ending sentences (it
+happens after long pauses, and then runs on to the end of the file), that stretch is transcribed
+again in two-minute pieces and the better result is kept. Hooks, motion and clips all depend on
+sentence ends, so if notes or captions read as one endless sentence, transcribe again.
+
+## Music and the beat: a dance clip, a montage, "cut it to the song", "make it 15 seconds"
+
+`node fable.mjs beats <song or video>` prints the tempo, where the beats fall, and a confidence
+(4 and up is a clear beat; under that the file is speech, ambience, or music without a steady
+pulse, and Fable will not move anything to it). It runs here, on FFmpeg; nothing is uploaded.
+
+In a captions file, `beat:` names the music the video goes out with: a sound or video file
+(beside the captions file, beside the video, or in `my-sounds/`), `own` for the clip's own sound,
+or a tempo like `116`. Then:
+
+- `keep:` parts start and end on a beat, each a whole number of beats long, so every cut lands
+  on the beat and every move inside a part stays on it while the song runs on underneath.
+- Caption times that are within 0.2 s of a beat move onto it. `@3` as a time means "when the third
+  kept part starts" (`@3+0.5` half a second in), which is how a montage is captioned: one line
+  per part.
+
+For a tighter cut of a clip made to music (an AI dance clip and the track it was generated to,
+a montage): watch the footage, pick the moments whose pose or action carries each line, write
+them as `keep:` ranges, name the reference track in `beat:`, and caption with `@1`, `@2`... Aim
+for whole bars (a multiple of four beats). The notes list each part's length in beats.
+
+The song itself is never put into the video: the user adds it in the app, where it is licensed,
+starting it with the video so the beats line up. Say that when you hand the draft over. If the
+reference track is a file the user gave you, use it only to find the beat.
+
+When the mouth has to match the song or a reference performer (a lip-sync trend, an AI lip-sync
+clip against its original, "the lips are off"), follow `.agents/skills/lip-sync/SKILL.md`: it
+measures the voice on a spectrogram and retimes the take with `tools/lipsync.py`.
+
+The built-in sound effects (tap, pop, click, ding, whoosh) are shaped tones made locally; files
+with those names in `my-sounds/` replace them.
+
 ## A script with the video
 
 If the user wrote the words, put them in a text file with the same name as the video
@@ -159,6 +298,19 @@ said, words the model missed are inserted in their place, and the model's stray 
 dropped. A first line `Hook: ...` (or simply the first line) becomes the first hook candidate.
 The notes report how many words matched. When the user pastes a script in chat, save it as
 that file first, then run the edit; do not retype captions by hand.
+
+## A second opinion: "review this", "what does Gemini think", "check the draft"
+
+`node fable.mjs review <slug>` (or a path to an .mp4) has Gemini watch the newest draft, frames
+and sound, and writes `outbox/<slug>-review.md`: a verdict, a hook score with a stronger opening
+from the words actually said, and timed notes marked Fix or Consider. It needs a free key from
+https://aistudio.google.com/apikey as `GEMINI_API_KEY=` in `.env` (get it the same way as the
+Groq key; never print it). It uploads the draft to Google and deletes it after, so run it only
+when the user asks for a review or has a rule that says to, never inside `edit` or `watch`; it
+refuses in local-only privacy mode. `--dry-run` shows what would be sent without uploading.
+Read the review, then tell the user the notes worth acting on in plain words and apply only the
+ones they agree to, as normal notes. The review is the model's opinion: the user's notes and
+`my-rules.md` win over it, and never add footage or music because a review suggested it.
 
 ## Notes become rules
 
@@ -170,10 +322,14 @@ that file first, then run the edit; do not retype captions by hand.
   kind of note comes twice), add it to `my-rules.md` as one plain line the autopilot can read
   (for example "Captions: lower third" or "Hook: never") plus the user's exact words and the
   date. A rule that only fits one kind of video gets a scope tag at the front: `[9:16]`,
-  `[16:9]`, `[<90s]`, or `[>90s]`, so a Reel note never fires on a long horizontal tutorial. Confirm in one line: "Saved as a rule: ...". Never write rules into `fable/`.
+  `[16:9]`, `[<90s]`, or `[>90s]`, so a Reel note never fires on a long horizontal tutorial. After writing a rule, run `node fable.mjs rules`: it prints what each line of `my-style.md` and `my-rules.md` was read as and which lines were not used. If your new line is under "Not used", it has no label Fable knows or no choice word after it; reword it, or accept that it is a note only you will act on. Confirm in one line: "Saved as a rule: ...". Never write rules into `fable/`.
 - A rule line `Copy to: <folder>` (a synced Drive folder, a NAS, a shared drive) makes Fable
   copy every draft, final, and notes file there as well as to `outbox/`. If the folder is not
   reachable, the local outbox still has everything and the log says the copy failed.
+- A rule line `Save to: <folder>` makes that folder the outbox: drafts, finals, notes, and
+  reviews are written there only, so a full laptop keeps one copy. Version numbers count both
+  folders. If the folder is unreachable or full, the file lands in `outbox/` and the log says
+  so. Hand-built recipes (a project's `build.mjs`) still write to `outbox/`; move those by hand.
 - House rule for AI-made footage: it carries a tag on every frame. Set `"tag": "AI-generated"`
   in `edit.json` (or `--tag`) whenever the source was generated (ViralReel, OpenMontage, any
   model); Fable draws it small, top right, under the platform band. Real footage gets no tag.
@@ -193,6 +349,73 @@ Tell the user to keep that terminal open; closing it stops the watcher. When the
 with notes on a watched draft, continue from "Notes become rules" using the slug in the
 notes file.
 
+## The post package: a cover and a post sheet with every final
+
+Every `final` (and `caption --final`, `stitch --final`) also writes two files beside the video:
+
+- `<slug>-cover.jpg`: the sharpest frame with the face front-on, taken from footage that has no
+  captions on it, with the hook card's words as the title (second line in the accent color),
+  placed under the chin or above the face and inside the middle of the frame, because profile
+  grids crop a 9:16 cover to its center.
+- `<slug>-post.txt`: caption options (the title, the opening line, the closing line), hashtags,
+  a before-you-post list (upload the cover, the app's AI label when the video is tagged, add the
+  sound when the track is silent or quiet, the draft check's verdict), and everything that is
+  said or shown, for the description.
+
+Nothing in the sheet is invented: captions are lines from the video, and hashtags are only what
+the video keeps coming back to (a name, a word said twice, a pair like "flood control", the
+title), so a short clip may get one or two. That is your starting point, not the deliverable.
+Before you hand it over, write the caption the user will actually post, in their voice and the
+language they post in (Taglish when that is their page), from the options and the transcript,
+without adding claims the video does not make; put it at the top of the sheet under
+`SUGGESTED CAPTION` and add two or three topic tags the words alone could not give. Standing tags
+go in `my-rules.md` as `Hashtags: #one #two`.
+
+Look at the cover before you send it: a mid-word mouth or half-closed eyes are common. The notes
+list two other good frames; `node fable.mjs post <slug> --cover-at <seconds>` switches, and
+`--title "Line one / line two"` changes the words. `node fable.mjs post <slug>` makes the package
+again at any time (also for a draft), `post <file.mp4>` makes a cover and a bare sheet for any
+video, and `--no-post` skips it on a final. Never upload the cover or post anything yourself.
+
+## The draft check: every render is checked before you show it
+
+After every render (`edit`, `rebuild`, `final`, `caption`, `stitch`) Fable reads the finished
+file start to end, in a few seconds, and writes a "Draft check" section into the notes:
+
+- FIX: wrong for a viewer. Black on frame 0 or a black gap, text under the app header or
+  buttons (outside the band from 14% to 80% of the height), text over the mouth.
+- LOOK: needs your eye. Text on the eyes or cheeks, sound much quieter or louder than the
+  -14 LUFS the apps play at, peaks that may crackle, a silent or missing sound track, a picture
+  that freezes before the end, an odd frame shape.
+- ok: what passed, in one line.
+
+The face is measured in the finished video twice a second, so zooms, crops and B-roll are all
+accounted for, and each finding names its time and the words on screen. When there is anything
+to fix or look at, `assets/check-moments.jpg` in the project shows exactly those frames: open it,
+then fix every FIX before showing the draft (move the text with `style.position` or a
+`position:` line, change the cut, or drop a card), and tell the user about each LOOK you leave
+in. Never report a draft as checked when the notes say the check was skipped.
+`assets/review-shots.png` now covers the whole video, not only its first shots.
+
+`node fable.mjs check <slug>` runs it again on the newest draft or final;
+`node fable.mjs check <file.mp4>` runs it on any video, including a hand-built one or a clip from
+another tool. For those it cannot know where the text is, so it checks the file, the sound and
+the picture and says so. `--no-check` skips it on a render.
+
+## Disk: "clean up", "free space", a render that fails on a full disk
+
+`node fable.mjs clean` prints what finished projects (a final is in the outbox) and projects idle
+for three days can give back, and deletes nothing. Show the user the total, then run it again
+with `--apply` on their yes. It removes only what the next rebuild writes anyway (cut footage,
+voice, mix, review sheets, the proxy, renders already in the outbox) and the working copy
+`raw.mp4`, and that last one only while the original video is still where it was: a later
+`rebuild` or `final` copies it in again on its own, same cut. Decisions (`edit.json`, transcript,
+plan, hand-edited `index.html`, B-roll downloads) always stay. Never touched: projects changed in
+the last three days (`--days N` changes that, `--all` includes them but keeps their working
+copy), hand-built projects, `inbox/`, and every outbox. `clean <slug>` looks at one project.
+Fable warns before a render when less than 1.5 GB is free. Originals in `inbox/` are the user's
+to delete; if they do, a cleaned project can no longer be rebuilt, so say that first.
+
 ## Small computers (8 GB of memory or less)
 
 Fable detects this and takes the light path on its own: the GPU encoder first for footage and
@@ -200,13 +423,13 @@ finals, a memory check before each render that names the apps holding the most m
 drafts in seconds. Tell the user, once, that closing the browser and other apps before a final
 gives the best quality, and that the Chrome renderer (`--engine browser`) runs single-worker on
 this hardware and is for motion-graphics specials only. Keep transcription on Groq when a key
-exists; local Whisper medium would take half the memory. Keep `fable/video-projects` trimmed:
-disk, not memory, is what stops a render first.
+exists; local Whisper medium would take half the memory. Keep `fable/video-projects` trimmed
+with `node fable.mjs clean`: disk, not memory, is what stops a render first.
 
 ## Never
 
 - Post, upload, or send a video anywhere. Say truthfully what left the computer: the notes
   file names Groq (audio) and the stock site (key words) when they were used.
-- Print or log the Groq key.
+- Print or log the Groq or Gemini key.
 - Commit or publish anything in `inbox/`, `outbox/`, `my-style.md`, `my-rules.md`,
   `my-sounds/`, or `fable/video-projects/`.

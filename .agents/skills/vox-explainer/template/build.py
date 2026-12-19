@@ -13,8 +13,15 @@ YEL, RED, BLUE, PINK, CREAM, INK, GOLD = (255, 220, 40), (226, 48, 40), (70, 150
 rng = np.random.default_rng(7)
 NOISE = np.asarray(Image.fromarray(rng.normal(128, 40, (H // 2, W // 2)).clip(0, 255).astype(np.uint8)).resize((W, H)).filter(ImageFilter.GaussianBlur(1))).astype(np.int16)[..., None] // 8 - 16
 
+# Off Windows: the repo's Montserrat (run from the repo root) and a system serif.
+ALT = {'ariblk': ['fable/fonts/Montserrat-ExtraBold.ttf'], 'arialbd': ['fable/fonts/Montserrat-Bold.ttf'],
+       'times': ['LiberationSerif-Regular.ttf', 'DejaVuSerif.ttf'], 'timesbd': ['LiberationSerif-Bold.ttf', 'DejaVuSerif-Bold.ttf']}
 @lru_cache(None)
-def font(n, f='ariblk'): return ImageFont.truetype(f'C:/Windows/Fonts/{f}.ttf', n)
+def font(n, f='ariblk'):
+    for p in [f'C:/Windows/Fonts/{f}.ttf'] + ALT[f]:
+        try: return ImageFont.truetype(p, n)
+        except OSError: pass
+    sys.exit(f'no font for {f}: not in Windows, and none of {ALT[f]} either')
 @lru_cache(None)
 def paper(col, dots=True):
     im = Image.new('RGB', (W, H), col)
@@ -74,8 +81,9 @@ def zoomed(im, z): w, h = W / z, H / z; return im.resize((W, H), Image.BILINEAR,
 os.makedirs(f'{tmp}/tv', exist_ok=True)
 if not glob.glob(f'{tmp}/tv/*.jpg'):
     subprocess.run(['ffmpeg', '-v', 'error', '-ss', '2', '-i', f'{tmp}/src.mp4', '-t', '6', '-vf', 'fps=12,crop=1080:810:0:130,scale=800:600', '-q:v', '3', f'{tmp}/tv/%03d.jpg'], check=True)
+TV = len(glob.glob(f'{tmp}/tv/*.jpg'))             # 72 from a clip of 8 s or more, fewer from a short one
 @lru_cache(80)
-def tvframe(i): return Image.open(f'{tmp}/tv/{i % 72 + 1:03d}.jpg').convert('RGB')
+def tvframe(i): return Image.open(f'{tmp}/tv/{i % TV + 1:03d}.jpg').convert('RGB')
 def tv(t, w=900):
     """a 1990 television playing the AI clip"""
     im = Image.new('RGBA', (940, 900)); d = ImageDraw.Draw(im)

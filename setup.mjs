@@ -30,6 +30,9 @@ if (Number(process.versions.node.split('.')[0]) < 22) missing.push('Node.js 22 o
 for (const [tool, flag, label] of [['git', '--version', 'Git'], ['ffmpeg', '-version', 'FFmpeg'], ['ffprobe', '-version', 'FFmpeg']]) {
   if (!run(tool, [flag], root, true)) missing.push(label);
 }
+// Every render reads its filter graph from a file, which FFmpeg learned in version 7.
+const ffv = spawnSync('ffmpeg', ['-version'], { encoding: 'utf8' }).stdout?.match(/ffmpeg version n?(\d+)\./);
+if (ffv && Number(ffv[1]) < 7) missing.push(`FFmpeg 7 or newer (this one is ${ffv[1]})`);
 if (missing.length) {
   const hint = win
     ? 'winget install OpenJS.NodeJS.LTS Git.Git Gyan.FFmpeg   (then open a new terminal)'

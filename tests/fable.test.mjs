@@ -466,9 +466,16 @@ test('style reader: a line is read by its label, as whole words, and the first c
   // Every choice the style setup offers, as the skill tells agents to write them.
   const full = read(['- Format: horizontal 16:9', '- Captions: key-word pills, lower third, #ff3366 highlight, bigger', '- Hook: never', '- Pace: natural, keep short pauses',
     '- Graphics: heavy motion graphics', '- Color: orange and teal', '- Sound: sound effects plus a quiet music bed', '- B-roll: lots of stock clips', '- Voice: natural',
-    '- Retakes: cut them', '- Stutters: ask first', '- Privacy: local only', '- Font: Bebas Neue', '- Copy to: D:\\\\Backup\\\\outbox (the NAS)', '- Hashtags: #pinoy #fyp'].join('\n')).style;
-  assert.deepEqual([full.format, full.captions, full.position, full.accent, full.hook, full.pace, full.graphics, full.grade, full.sound, full.broll, full.voice, full.retakes, full.stutters, full.privacy, full.font],
-    ['horizontal', 'pills', 'lower', '#ff3366', false, 'natural', 'heavy', 'orange-teal', 'music', 'lots', 'natural', 'cut', 'suggest', 'local', 'Bebas Neue']);
+    '- Retakes: cut them', '- Stutters: ask first', '- Privacy: local only', '- Copy to: D:\\\\Backup\\\\outbox (the NAS)', '- Hashtags: #pinoy #fyp'].join('\n')).style;
+  assert.deepEqual([full.format, full.captions, full.position, full.accent, full.hook, full.pace, full.graphics, full.grade, full.sound, full.broll, full.voice, full.retakes, full.stutters, full.privacy],
+    ['horizontal', 'pills', 'lower', '#ff3366', false, 'natural', 'heavy', 'orange-teal', 'music', 'lots', 'natural', 'cut', 'suggest', 'local']);
+  // A stricter privacy line is still privacy; only a leading or closing "no"/"off" switches it off.
+  for (const [line, want] of [['local only, no cloud', 'local'], ['local only. No uploads.', 'local'], ['offline, nothing goes to Groq', 'local'], ['off', 'normal'], ['local only off', 'normal'], ['no', 'normal']]) {
+    assert.equal(read('- Privacy: ' + line).style.privacy, want, line);
+  }
+  // A folder name may hold brackets and the line may carry a scope tag; a trailing bracket is a comment.
+  assert.equal(read('- Save to: C:\\Videos (new)\\out').style.saveTo, 'C:\\Videos (new)\\out');
+  assert.equal(read('- [9:16] Save to: D:\\out (the NAS)').style.saveTo, 'D:\\out');
   assert.ok(Math.abs(full.scale - 1.15) < 1e-9);
   assert.equal(full.copyTo, 'D:\\\\Backup\\\\outbox');
   assert.deepEqual(full.hashtags, ['#pinoy', '#fyp']);
@@ -602,4 +609,17 @@ test('voice care: the recording is measured and gets only what it needs', async 
   assert.ok(lv.speech > -17 && lv.speech < -13, `speech ${lv.speech}`);
   assert.ok(lv.noise > -46 && lv.noise < -40, `noise ${lv.noise}`);
   assert.deepEqual(levels(new Int16Array(100), rate), { noise: -90, speech: -90 });
+});
+
+test('this FFmpeg reads a filter graph from a file, which every render needs (FFmpeg 7 or newer)', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'fable-ffmpeg-'));
+  try {
+    writeFileSync(join(dir, 'g.filter'), '[0:v]null[v]');
+    const r = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=64x64:d=0.1', '-/filter_complex', 'g.filter', '-map', '[v]', '-f', 'null', '-'], { cwd: dir, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr || String(r.error));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

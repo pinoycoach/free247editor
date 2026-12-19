@@ -16,6 +16,8 @@ test('the newest draft of a slug is the one reviewed, a path is taken as given',
     assert.equal(findDraft('cat-v1', dir).slug, 'cat');
     assert.equal(findDraft(join(dir, 'cat-final.mp4'), dir).slug, 'cat');
     assert.equal(findDraft('dog', dir), null);
+    writeFileSync(join(dir, 'wide-horizontal-v1.mp4'), 'x');
+    assert.equal(findDraft('wide', dir).file, join(dir, 'wide-horizontal-v1.mp4'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -33,7 +35,7 @@ test('with a save-to folder, the newest draft in either folder is reviewed', () 
 
 test('the prompt carries style and rules but never the Copy to or Save to folder', () => {
   const p = buildPrompt({
-    styleText: '- Captions: word by word.',
+    styleText: '- Captions: word by word.\n- Save to: G:\\My Drive\\Other',
     rulesText: '- Names: the dog is "Phi Phi".\n- Copy to: G:\\My Drive\\Stitcher\\outbox\n- Save to: G:\\My Drive\\Stitcher\\outbox',
     notesText: 'Cut 4 pauses.',
   });

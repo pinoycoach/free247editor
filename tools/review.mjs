@@ -55,7 +55,7 @@ export function findDraft(target, outbox) {
     return { file, slug: basename(file).replace(/\.mp4$/i, '').replace(/-(v\d+|final)$/i, '') };
   }
   const slug = target.replace(/\.mp4$/i, '').replace(/-(v\d+|final)$/i, '');
-  const re = new RegExp(`^${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-(v\\d+|final)\\.mp4$`, 'i');
+  const re = new RegExp(`^${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(-horizontal)?-(v\\d+|final)\\.mp4$`, 'i');
   const drafts = [].concat(outbox).filter((d) => existsSync(d)).flatMap((d) => readdirSync(d).filter((f) => re.test(f)).map((f) => join(d, f)));
   if (!drafts.length) return null;
   drafts.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
@@ -64,7 +64,8 @@ export function findDraft(target, outbox) {
 
 // What the reviewer is told: the user's style and rules (minus file paths), and what Fable did.
 export function buildPrompt({ styleText = '', rulesText = '', notesText = '' } = {}) {
-  const rules = rulesText.split(/\r?\n/).filter((l) => !/^\s*-?\s*(copy to|mirror( to)?|also save to|save to|outbox):/i.test(l)).join('\n').trim();
+  const noFolders = (t) => t.split(/\r?\n/).filter((l) => !/^\s*-?\s*(copy to|mirror( to)?|also save to|save to|outbox):/i.test(l)).join('\n').trim();
+  const rules = noFolders(rulesText), style = noFolders(styleText);
   return [
     'You are reviewing a short social video draft for a creator before they post it. Watch the whole video with sound.',
     'Judge it as a viewer scrolling a phone feed would: does the opening stop the scroll, is it clear what the video is about',
@@ -73,7 +74,7 @@ export function buildPrompt({ styleText = '', rulesText = '', notesText = '' } =
     'Only report problems you can actually see or hear, each with its time on this draft as MM:SS. Prefer a few sharp notes over many weak ones.',
     'Captions may be in English, Tagalog, or Taglish: that is intended, never flag the language itself. Names in the rules are spelled correctly there.',
     'Never suggest adding stock footage, music, or AI-generated footage that is not already in the video. Write in short plain words, no jargon.',
-    styleText.trim() && `\nThe creator's style:\n${styleText.trim()}`,
+    style && `\nThe creator's style:\n${style}`,
     rules && `\nThe creator's standing rules (they win over the style):\n${rules}`,
     notesText.trim() && `\nThe editor's notes on this draft (what was cut and why):\n${notesText.trim().slice(0, 4000)}`,
   ].filter(Boolean).join('\n');

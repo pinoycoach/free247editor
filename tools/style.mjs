@@ -27,7 +27,7 @@ export function ruleApplies(line, media) {
 
 export const DEFAULT_STYLE = {
   format: 'vertical', captions: 'word', position: 'upper', color: '#ffffff', accent: '#facc15',
-  hook: true, pace: 'tight', graphics: 'some', grade: 'natural', sound: 'light', font: 'Montserrat', broll: 'none',
+  hook: true, pace: 'tight', graphics: 'some', grade: 'natural', sound: 'light', broll: 'none',
 };
 
 const NEVER = /\b(never|no|none|off|wala|walang|huwag|don't|do not)\b/;
@@ -48,7 +48,7 @@ function colorIn(v) {
   return name ? COLORS[name[1]] : null;
 }
 const POSITION = { upper: /\b(upper|top|taas)\b/, middle: /\b(middle|center|centre|gitna)\b/, lower: /\b(lower|bottom|baba)\b/ };
-const path = (raw) => { const m = raw.match(/:\s*(.+?)\s*(?:\(.*)?$/); return m ? m[1].trim().replace(/^["']|["']$/g, '') : null; };
+const path = (raw) => { const m = raw.replace(/\[[^\]]*\]/g, '').match(/:\s*(.+?)(?:\s+\([^)]*\)?)?\s*$/); return m ? m[1].trim().replace(/^["']|["']$/g, '') : null; };
 
 // Each reader gets the choice text (lowercase, brackets removed) and the raw line, and returns the
 // settings it found as { key: value }. An empty result means the line said nothing Fable can use.
@@ -79,9 +79,8 @@ const READERS = {
   saveTo: (v, raw) => { const p = path(raw); return p ? { saveTo: p } : {}; },
   retakes: (v) => ({ retakes: /\b(cut|remove|auto)\b/.test(v) && !NEVER.test(v) ? 'cut' : 'suggest' }),
   stutters: (v) => ({ stutters: /\b(suggest|ask|keep)\b/.test(v) || NEVER.test(v) ? 'suggest' : 'cut' }),
-  privacy: (v) => ({ privacy: /\b(local|offline|stealth|only)\b/.test(v) && !/\b(no|off)\b/.test(v) ? 'local' : 'normal' }),
+  privacy: (v) => ({ privacy: /\b(local|offline|stealth|only)\b/.test(v) && !/^\s*(no|off|none|normal)\b|\b(no|off)[\s.]*$/.test(v) ? 'local' : 'normal' }),
   broll: (v) => (NEVER.test(v) ? { broll: 'none' } : { broll: first(v, { lots: /\b(lots|heavy|marami|many|every)\b/ }) || 'some' }),
-  font: (v, raw) => { const m = raw.match(/:\s*([A-Za-z][A-Za-z0-9 ]{2,30})/); return m ? { font: m[1].trim() } : {}; },
   hashtags: (v, raw, style) => ({ hashtags: [...new Set([...(style?.hashtags || []), ...(raw.match(/#[\p{L}\p{N}_]+/gu) || [])])] }),
   // Names are for the transcriber (knownNames in fable.mjs); they are read, just not a style setting.
   names: () => ({ names: true }),
@@ -106,7 +105,6 @@ const LABELS = [
   [/^stutters?$/, 'stutters'],
   [/^(privacy|stealth|offline)$/, 'privacy'],
   [/^(b-?roll|stock( footage| clips?)?)$/, 'broll'],
-  [/^(caption )?font$/, 'font'],
   [/^hashtags?$/, 'hashtags'],
   [/^names?$/, 'names'],
 ];

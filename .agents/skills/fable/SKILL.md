@@ -100,7 +100,7 @@ anything in (brackets) is ignored. Then run `node fable.mjs rules` and check eve
 as you meant. If a video is already in `inbox/`, run the autopilot on it right away as the sample.
 
 Labels Fable reads: Format, Captions, Caption position, Caption color, Accent, Caption size,
-Hook, Pace, Graphics, Color, Sound, Voice, B-roll, Font, Retakes, Stutters, Privacy, Names,
+Hook, Pace, Graphics, Color, Sound, Voice, B-roll, Retakes, Stutters, Privacy, Names,
 Hashtags, Save to, Copy to. A line with any other label ("Benta-serye: ...") is a note for you,
 the agent: the autopilot ignores it whatever words it contains, and `rules` lists it as not used.
 

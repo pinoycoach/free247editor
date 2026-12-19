@@ -1,9 +1,9 @@
 """Cut a person out of frames of src.mp4 (run inside the scratch dir). Writes cut/<seconds>.png and the check sheet cuts.jpg.
 Each row is (seconds, hair centre x, hairline y, half width, top of hair), read off a 180x320 thumbnail; P patches the neck, read off cuts.jpg (270x480)."""
-import cv2,numpy as np,sys
-cap=cv2.VideoCapture('src.mp4'); R=[]
+import cv2,numpy as np,os
+cap=cv2.VideoCapture('src.mp4'); R=[]; os.makedirs('cut',exist_ok=True)   # imwrite fails silently without the folder
 for t,hx,hy,hw,top in [(0.1,95,75,36,46),(2.2,95,62,34,36),(3.4,95,60,36,32),(5.9,90,45,40,12),(7.6,100,45,40,10),(8.4,90,45,42,12),(9.9,85,45,44,7)]:
-    cap.set(cv2.CAP_PROP_POS_MSEC,t*1000); ok,f=cap.read(); s=cv2.resize(f,(540,960))
+    cap.set(cv2.CAP_PROP_POS_MSEC,t*1000); ok,f=cap.read(); assert ok,f'no frame at {t} s in src.mp4'; s=cv2.resize(f,(540,960))
     g=cv2.cvtColor(s,cv2.COLOR_BGR2GRAY); m=np.full(g.shape,cv2.GC_PR_BGD,np.uint8)
     m[cv2.GaussianBlur(g,(0,0),3)>75]=cv2.GC_PR_FGD; m[cv2.erode((g>100).astype(np.uint8),np.ones((9,9)))>0]=cv2.GC_FGD
     m[:40]=cv2.GC_BGD

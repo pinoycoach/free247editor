@@ -46,6 +46,7 @@ import { coverCenter, postSheet, screenWords, sentences } from './tools/post.mjs
 import { detectBeats, gridFromBpm, snapPieces, snapToBeat } from './tools/beats.mjs';
 import { parseStyle, ruleApplies, rulesReport } from './tools/style.mjs';
 import { clipName, findClips } from './tools/long.mjs';
+import { findDraft } from './tools/review.mjs';
 import { measureVoice, voiceChain } from './tools/voice.mjs';
 
 const FPS = 30;
@@ -77,7 +78,7 @@ const { values: opt, positionals } = parseArgs({
 const [command, target] = positionals;
 
 const log = (msg) => console.log(`[fable] ${msg}`);
-const die = (msg, code = 1) => { console.error(`[fable] ${msg}`); process.exit(code); };
+const die = (msg, code = 1) => { if (command === 'watch') throw new Error(msg); console.error(`[fable] ${msg}`); process.exit(code); };
 const r3 = (n) => Math.round(n * 1000) / 1000;
 const frames = (s) => Math.round(s * FPS);
 const secs = (f) => f / FPS;
@@ -196,13 +197,19 @@ function probe(video) {
 }
 
 // ---------- project ----------
+// A file name as a project name: lowercase, dashes, 40 characters at most.
+const nameSlug = (file, fallback) => parse(file).name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || fallback;
 function slugify(name) {
-  const base = parse(name).name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'video';
+  const base = nameSlug(name, 'video');
   const date = new Date().toISOString().slice(0, 10);
   let slug = base.includes(date) ? base : `${base}-${date}`;
   let n = 2;
   while (existsSync(join(projects, slug))) slug = `${base}-${date}-${n++}`;
   return slug;
+}
+function sameSource(saved, source, slug) {
+  const was = existsSync(saved) ? JSON.parse(readFileSync(saved, 'utf8')).source : null;
+  if (was && resolve(was) !== resolve(source)) die(`the project "${slug}" belongs to another video (${was}). Give this one its own name: --slug ${slug}-2`);
 }
 function newProject(slug, dims) {
   const dir = join(projects, slug);
@@ -776,7 +783,7 @@ html,body{margin:0;width:${W}px;height:${H}px;overflow:hidden;background:${bg}}
 #fade{position:absolute;left:0;top:0;width:${W}px;height:${Math.round(H * 0.4)}px;background:linear-gradient(rgba(0,0,0,.6),rgba(0,0,0,.35) 55%,rgba(0,0,0,0))}
 #cap{position:absolute;left:${capX}px;top:${capY}px;width:${capW}px;height:${capH}px}
 .c{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;opacity:0;visibility:hidden;
-  font-family:'${style.font}',sans-serif;font-weight:800;line-height:1.05;color:${style.color};
+  font-family:'Montserrat',sans-serif;font-weight:800;line-height:1.05;color:${style.color};
   -webkit-text-stroke:2px rgba(0,0,0,.45);paint-order:stroke fill;text-shadow:0 5px 0 rgba(0,0,0,.55),0 10px 32px rgba(0,0,0,.75)}
 .word{font-size:${big}px}.word.long{font-size:${Math.round(big * 0.78)}px}.word.key{color:${style.accent}}
 .hook{flex-direction:column;gap:${Math.round(big * 0.14)}px;font-size:${Math.round(big * 0.82)}px}.hook span{display:block}.hook .acc{color:${style.accent}}
@@ -994,10 +1001,9 @@ function checkCommand(target) {
   let video = existsSync(resolve(target)) && statSync(resolve(target)).isFile() ? resolve(target) : null;
   const slug = video ? parse(video).name.replace(/[-_](final|v\d+)$/i, '') : target;
   if (!video) {
-    const re = new RegExp(`^${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(-horizontal)?-(final|v\\d+)\\.mp4$`);
-    const found = outboxes(style).flatMap((d) => readdirSync(d).filter((f) => re.test(f)).map((f) => join(d, f))).map((f) => ({ f, t: statSync(f).mtimeMs })).sort((a, b) => b.t - a.t)[0];
+    const found = findDraft(slug, outboxes(style));
     if (!found) die(`no draft or final of "${slug}" in the outbox, and no file at ${resolve(target)}`);
-    video = found.f;
+    video = found.file;
   }
   // Where the text sits, when a Fable build made this video.
   const dir = join(projects, slug);
@@ -1077,7 +1083,7 @@ function makePost({ slug, style, dir, video, clean = null, range = null, title =
 function postCommand(target) {
   const style = readStyle();
   const file = existsSync(resolve(target)) && statSync(resolve(target)).isFile() ? resolve(target) : null;
-  const slug = opt.slug || (file ? parse(file).name.replace(/[-_](final|v\d+)$/i, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') : target);
+  const slug = opt.slug || (file ? nameSlug(file.replace(/[-_](final|v\d+)(\.[^.]+)$/i, '$2'), 'video') : target);
   const dir = join(projects, slug);
   let video = file;
   if (!video) {
@@ -1452,7 +1458,7 @@ function stitch(folder) {
   const tag = opt.tag || (brief.ai || clips.some((c) => /higgsfield|kling|veo|sora|ai[-_ ]generated/i.test(c.name)) ? 'AI-generated' : null);
   const style = readStyle();
 
-  const slug = opt.slug || parse(src).name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'stitch';
+  const slug = opt.slug || nameSlug(src, 'stitch');
   const dir = join(projects, slug);
   mkdirSync(join(dir, 'assets'), { recursive: true });
   const { w: W, h: H } = stitchFrame(order[0].width, order[0].height);
@@ -1553,8 +1559,9 @@ function captionVideo(target) {
   const prev = !existsSync(resolve(target)) && existsSync(prevPath) ? JSON.parse(readFileSync(prevPath, 'utf8')) : null;
   const source = prev ? prev.source : resolve(target);
   if (!existsSync(source)) die(prev ? `the video for ${target} is gone: ${source}` : `not found: ${source}`);
-  const slug = opt.slug || prev?.slug || parse(source).name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'captioned';
+  const slug = opt.slug || prev?.slug || nameSlug(source, 'captioned');
   const dir = join(projects, slug);
+  sameSource(join(dir, 'caption.json'), source, slug);
   mkdirSync(join(dir, 'assets'), { recursive: true });
   // The lines: --lines, or <video>.captions.txt beside the video, or the copy kept in the project.
   const kept = join(dir, 'captions.txt');
@@ -1714,8 +1721,9 @@ async function clipsCommand(target) {
   const prev = !existsSync(resolve(target)) && existsSync(prevPath) ? JSON.parse(readFileSync(prevPath, 'utf8')) : null;
   const source = prev ? prev.source : resolve(target);
   if (!existsSync(source)) die(prev ? `the recording for ${target} is gone: ${source}` : `not found: ${source}`);
-  const slug = opt.slug || prev?.slug || parse(source).name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'recording';
+  const slug = opt.slug || prev?.slug || nameSlug(source, 'recording');
   const dir = join(projects, slug), clipsPath = join(dir, 'clips.json');
+  sameSource(clipsPath, source, slug);
   mkdirSync(join(dir, 'assets'), { recursive: true });
   const style = readStyle();
   const info = probe(source);

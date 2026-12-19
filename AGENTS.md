@@ -7,3 +7,5 @@ agent has not loaded it yet, read it before you act on "start", "edit this", a d
 video, notes on a draft, or anything about the user's style or rules.
 
 If `HANDOVER.md` is in this folder, read it first: it says where the work stands.
+
+On a cloud machine or a fresh clone, read `CLOUD.md` first.

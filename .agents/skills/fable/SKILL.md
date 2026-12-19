@@ -145,6 +145,9 @@ API). The default is to use none of them.
 5. Open the draft. Tell the user in 3 to 5 short bullets what you did (the notes file has the
    numbers), list anything the autopilot left in for them to decide, then ask for notes.
 
+For a narrated collage ("make it like Vox", "add pizzazz", a history or how-to story), follow
+`.agents/skills/vox-explainer/SKILL.md`.
+
 ## Finished clips to join: a folder of AI clips, a brief, "stitch these"
 
 When the source is several finished clips (a Higgsfield or Kling short, takes meant to play as
@@ -159,8 +162,8 @@ project to check order and placement. On approval, `--final`. A brief may ask fo
 be saved back to its folder; that is an upload, so ask first, then copy it there.
 
 **Commentary stitch** (a news clip plus a meme, "make a point in the caption", "use Cashie
-instead of the human"): the recipe is `fable/video-projects/coffee-tax-cashie/build.py` and
-`build2.py` (approved 2026-11-27 as kape-tax-short). The point lives in the captions (Taglish,
+instead of the human"): the recipe is `recipes/meme-stitch/build.py` and
+`build2.py` (approved 2026-11-27; other formats are in `recipes/README.md`). The point lives in the captions (Taglish,
 emojis), written with `caption` on the joined video. Find the meme's human shots with ffmpeg
 `select='gt(scene,0.25)'`, check the borderline frames, and lay slow zooms of the user's pet
 photo over them (free; AI video only after a yes). Show the speaker for at most 4 s, on the line

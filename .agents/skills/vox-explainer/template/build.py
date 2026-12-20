@@ -13,15 +13,13 @@ YEL, RED, BLUE, PINK, CREAM, INK, GOLD = (255, 220, 40), (226, 48, 40), (70, 150
 rng = np.random.default_rng(7)
 NOISE = np.asarray(Image.fromarray(rng.normal(128, 40, (H // 2, W // 2)).clip(0, 255).astype(np.uint8)).resize((W, H)).filter(ImageFilter.GaussianBlur(1))).astype(np.int16)[..., None] // 8 - 16
 
-# Off Windows: the repo's Montserrat (run from the repo root) and a system serif.
-ALT = {'ariblk': ['fable/fonts/Montserrat-ExtraBold.ttf'], 'arialbd': ['fable/fonts/Montserrat-Bold.ttf'],
-       'times': ['LiberationSerif-Regular.ttf', 'DejaVuSerif.ttf'], 'timesbd': ['LiberationSerif-Bold.ttf', 'DejaVuSerif-Bold.ttf']}
+# Only fonts that ship in the repo, so the laptop and a cloud machine draw the same letters.
+FONTS = {'ariblk': 'Montserrat-ExtraBold', 'arialbd': 'Montserrat-Bold', 'times': 'LiberationSerif-Regular', 'timesbd': 'LiberationSerif-Bold'}
 @lru_cache(None)
 def font(n, f='ariblk'):
-    for p in [f'C:/Windows/Fonts/{f}.ttf'] + ALT[f]:
-        try: return ImageFont.truetype(p, n)
-        except OSError: pass
-    sys.exit(f'no font for {f}: not in Windows, and none of {ALT[f]} either')
+    p = f'fable/fonts/{FONTS[f]}.ttf'
+    try: return ImageFont.truetype(p, n)
+    except OSError: sys.exit(f'font not found: {p}. Run this from the repo root.')
 @lru_cache(None)
 def paper(col, dots=True):
     im = Image.new('RGB', (W, H), col)

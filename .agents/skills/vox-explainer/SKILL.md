@@ -47,8 +47,10 @@ Part of Fable: read `.agents/skills/fable/SKILL.md` for the house rules (Save to
 7. **Stills before the render.** Pass times as the last argument for a sheet in seconds; the full
    render takes about 5 minutes on this laptop. Look for clipped titles, labels over faces, empty
    beats, and things peeking in from the edge early.
-8. **Check the render:** a frame a second, words transcribed from the final mix, loudness near
-   -14 to -17 LUFS, peak under -1 dB. Say that nobody has listened to it by ear.
+8. **Check the render:** `node fable.mjs check <out.mp4>` first: it says when the sound ends
+   before the picture, which the file's own length hides (a cloud build lost its sound at 20 s
+   and still read 42 s). Then a frame a second, words transcribed from the final mix, loudness
+   near -14 to -17 LUFS, peak under -1 dB. Say that nobody has listened to it by ear.
 
 ## Look
 

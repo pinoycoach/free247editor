@@ -247,8 +247,9 @@ if __name__ == '__main__':
     sfx(); src, vo = f'{tmp}/src.mp4', f'{tmp}/vo12.wav'
     enc = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{W}x{H}', '-r', str(FPS), '-i', '-', '-i', src, '-i', src, '-i', vo, '-f', 's16le', '-ar', '48000', '-ac', '1', '-i', f'{tmp}/sfx.raw',
         '-filter_complex',                         # music: voice intro once, then its 16-beat loop, ducked under the narration
-        '[1:a]aresample=48000,atrim=0:11.91[a];[2:a]aresample=48000,atrim=4.22:11.91,asetpts=PTS-STARTPTS,asplit=4[b][c][d][e];[a][b]acrossfade=d=0.01[x];[x][c]acrossfade=d=0.01[y];[y][d]acrossfade=d=0.01[z];[z][e]acrossfade=d=0.01,'
-        f"volume='if(lt(t,3.2),1.5,0.55)':eval=frame[mus];[3:a]aresample=48000,adelay={int(VO*1000)}:all=1,acompressor=threshold=0.1:ratio=3:attack=5:release=80:makeup=2.2,apad,asplit[v][key];[mus][key]sidechaincompress=threshold=0.03:ratio=4:attack=15:release=250[m];"
+        # concat and apad, not acrossfade: on FFmpeg 7.1 the crossfade chain ended the music, and with it the whole mix, at 20 s
+        '[1:a]aresample=48000,atrim=0:11.91[a];[2:a]aresample=48000,atrim=4.22:11.91,asetpts=PTS-STARTPTS,asplit=4[b][c][d][e];[a][b][c][d][e]concat=n=5:v=0:a=1,'
+        f"volume='if(lt(t,3.2),1.5,0.55)':eval=frame,apad[mus];[3:a]aresample=48000,adelay={int(VO*1000)}:all=1,acompressor=threshold=0.1:ratio=3:attack=5:release=80:makeup=2.2,apad,asplit[v][key];[mus][key]sidechaincompress=threshold=0.03:ratio=4:attack=15:release=250[m];"
         f'[v]aformat=channel_layouts=stereo[v2];[4:a]aformat=channel_layouts=stereo[fx];[m][v2][fx]amix=inputs=3:normalize=0:duration=first,alimiter=limit=0.84:level=0,afade=t=out:st={END-.5:.2f}:d=0.5[o]',
         '-map', '0:v', '-map', '[o]', '-t', f'{END}', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '48000', '-b:a', '192k', '-movflags', '+faststart', out], stdin=subprocess.PIPE)
     for i in range(round(END * FPS)): enc.stdin.write(overlay(frame(i / FPS), i / FPS).tobytes())

@@ -17,6 +17,7 @@ editing or coding terms. Run every command from the repo root unless a step says
 | `fable.mjs` | The autopilot: `edit`, `rebuild`, `final`, `stitch`, `caption`, `clips`, `beats`, `post`, `check`, `watch`, `status`, `rules`, `clean`, `review`. |
 | `tools/transcribe.mjs` | Free word-level transcription (Groq, or `--local` faster-whisper). |
 | `tools/review.mjs` | Opt-in draft review by Gemini (`node fable.mjs review <slug>`). |
+| `tools/remote.mjs` | Runs an edit on a second computer and brings the draft back (`SECOND-COMPUTER.md`). |
 | `inbox/` | Raw videos the user wants edited. |
 | `outbox/` | Every draft and final, named `<slug>-v1.mp4`, `<slug>-final.mp4`, plus `<slug>-notes.md`; with a final, `<slug>-cover.jpg` and `<slug>-post.txt`. |
 | `my-style.md` | The user's style, written during style setup. |
@@ -415,6 +416,11 @@ the last three days (`--days N` changes that, `--all` includes them but keeps th
 copy), hand-built projects, `inbox/`, and every outbox. `clean <slug>` looks at one project.
 Fable warns before a render when less than 1.5 GB is free. Originals in `inbox/` are the user's
 to delete; if they do, a cleaned project can no longer be rebuilt, so say that first.
+
+## Another computer: "edit this on the asus"
+
+Run `node tools/remote.mjs <host> edit "<video>"`, where `<host>` is that computer's name in
+`~/.ssh/config`. `SECOND-COMPUTER.md` has the setup, how to change a draft there, and what to do when it fails.
 
 ## Small computers (8 GB of memory or less)
 

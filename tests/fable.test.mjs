@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { planCuts, timeline, buildCaptions, hookCandidates, chooseHook, hookGate, insideSilence, untranscribed, layoutFor, ruleApplies } from '../fable.mjs';
+import { planCuts, hasEndCard, timeline, buildCaptions, hookCandidates, chooseHook, hookGate, insideSilence, untranscribed, layoutFor, ruleApplies } from '../fable.mjs';
 import { buildAss, captionLayout } from '../tools/fast-render.mjs';
 
 const W = (text, start, end) => ({ text, start, end });
@@ -23,6 +23,33 @@ test('a pause is only cut where the audio is actually quiet', () => {
 test('without silence data the transcript gap is trusted (legacy behaviour)', () => {
   const r = planCuts(prayer, 7.5, tight, null);
   assert.ok(r.deletes.some((d) => d.start > 1.6 && d.end < 2.6));
+});
+
+test('the silent tail is cut as dead air, unless it is an end card', () => {
+  const words = [W('Bye.', 0.1, 0.5)], quiet = [{ start: 0.5, end: 4 }];
+  assert.ok(planCuts(words, 4, tight, quiet).keeps.at(-1).src1 < 1);
+  assert.equal(planCuts(words, 4, tight, quiet, [], true).keeps.at(-1).src1, 4);
+});
+
+test('an end card is a new shot after the last word; a still or moving single shot is not', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'fable-card-'));
+  const make = (name, graph) => {
+    const file = join(dir, name);
+    const r = spawnSync('ffmpeg', ['-v', 'error', '-filter_complex', graph, '-map', '[v]', '-c:v', 'libx264', '-preset', 'ultrafast', file], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return file;
+  };
+  try {
+    const card = make('card.mp4', 'color=white:s=180x320:r=30:d=2[a];color=black:s=180x320:r=30:d=2[b];[a][b]concat=n=2[v]');
+    const plain = make('plain.mp4', 'testsrc=s=180x320:r=30:d=4[v]');
+    assert.equal(hasEndCard(card, W('Bye.', 1, 1.5)), true);
+    assert.equal(hasEndCard(card, W('Bye.', 2.5, 3)), false, 'a cut before the last word is not an end card');
+    assert.equal(hasEndCard(plain, W('Bye.', 1, 1.5)), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('a repeated name is never cut as a stutter', () => {

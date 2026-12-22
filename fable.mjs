@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Fable autopilot: a raw recording in, a cut, captioned, mixed draft out. No agent in the loop.
 //
-//   node fable.mjs edit <video> [--slug name] [--script words.txt] [--format vertical|horizontal|both] [--quality draft|standard|high]
+//   node fable.mjs edit <video> [--slug name] [--script words.txt] [--format vertical|horizontal|both] [--tag AI-generated] [--quality draft|standard|high]
 //       A script beside the video (same name, .txt or .md) is picked up on its own: captions then
 //       show the script's words at the moment they were said, and the hook comes from its first line.
 //   node fable.mjs rebuild <slug> [--quality ...]   after editing fable/video-projects/<slug>/edit.json
@@ -263,6 +263,12 @@ function detectSilence(file, { noise = -35, min = 0.15 } = {}) {
   if (open !== null) out.push({ start: open, end: Infinity });
   return out;
 }
+// A picture that changes to another shot after the last word is an end card, not dead air.
+// shortcut: only a hard cut counts, a slow fade to the card does not; upgrade if fades get cut too.
+function hasEndCard(file, lastWord) {
+  const r = spawnSync('ffmpeg', ['-hide_banner', '-nostats', '-ss', String(lastWord.start), '-i', file, '-an', '-vf', "select='gt(scene,0.25)',showinfo", '-f', 'null', '-'], { encoding: 'utf8', maxBuffer: 1 << 26, windowsHide: true });
+  return /pts_time:/.test(r.stderr || '');
+}
 // Phone recordings carry room noise, so one fixed threshold finds nothing. Start strict and loosen
 // until the pauses the transcript shows are mostly quiet; stop there. Returns { silences, noise }.
 function detectSilenceAdaptive(file, words, gapMin = 0.42) {
@@ -319,7 +325,7 @@ function knownNames() {
   return [...names];
 }
 
-function planCuts(words, duration, style, silences = null, names = []) {
+function planCuts(words, duration, style, silences = null, names = [], endCard = false) {
   const gapMin = style.pace === 'tight' ? 0.42 : 0.8;
   const headPad = 0.12, tailPad = 0.35;
   const deletes = [], suggestions = [], missed = [];
@@ -334,7 +340,7 @@ function planCuts(words, duration, style, silences = null, names = []) {
   if (!words.length) return { deletes: [], suggestions, missed, keeps: [{ src0: 0, src1: duration }] };
 
   if (words[0].start - headPad > 0) pause(0, words[0].start - headPad, 'dead air before the first word', 0, words[0].start);
-  if (duration > words.at(-1).end + tailPad) pause(words.at(-1).end + tailPad, duration, 'dead air after the last word', words.at(-1).end, duration);
+  if (!endCard && duration > words.at(-1).end + tailPad) pause(words.at(-1).end + tailPad, duration, 'dead air after the last word', words.at(-1).end, duration);
   for (let i = 1; i < words.length; i++) {
     const prev = words[i - 1], next = words[i], gap = next.start - prev.end;
     if (gap < gapMin) continue;
@@ -1149,8 +1155,8 @@ async function build(dir, edit, { quality = 'draft', render: doRender = true, fi
   const facePath = join(dir, 'assets/face.json');
   const face = existsSync(facePath) ? (JSON.parse(readFileSync(facePath, 'utf8')).summary || null) : null;
   if (face) style.face = face;
-  // The house rule for AI-made footage: a tag on every frame. From edit.json "tag" or --tag.
-  const tag = edit.tag || opt.tag || null;
+  // The house rule for AI-made footage: a tag on every frame. --tag is saved in edit.json, so finals keep it.
+  const tag = edit.tag || null;
   // Motion ("Graphics:" in the style): punch-ins and cards, planned from the words on every build so
   // they follow the cut. edit.json "motion": false turns it off; an object there replaces the plan.
   // Projects made before motion existed (version 1) keep their look, so a draft approved without
@@ -1373,7 +1379,9 @@ async function edit(video) {
   // Cuts need two opinions: the transcript (where words are) and the audio (where it is really quiet).
   const { silences, noise } = info.hasAudio ? detectSilenceAdaptive(join(dir, 'assets/raw.mp4'), words, style.pace === 'tight' ? 0.42 : 0.8) : { silences: [{ start: 0, end: norm.duration }], noise: null };
   if (noise !== null) log(`silence floor ${noise} dB: ${silences.length} quiet stretches`);
-  const cuts = planCuts(words, norm.duration, style, silences, names);
+  const endCard = words.length > 0 && hasEndCard(join(dir, 'assets/proxy.mp4'), words.at(-1));
+  if (endCard) log('end card after the last word: kept');
+  const cuts = planCuts(words, norm.duration, style, silences, names, endCard);
   const missed = info.hasAudio ? untranscribed(words, silences, norm.duration) : [];
   if (missed.length) log(`voice without words at ${missed.map((m) => `${m.start}-${m.end}s`).join(', ')}: kept, check the transcript there`);
   const editDoc = {
@@ -1384,7 +1392,7 @@ async function edit(video) {
     removed: cuts.deletes.map((d) => ({ start: r3(d.start), end: r3(d.end), reason: d.reason })),
     suggestions: cuts.suggestions.map((s) => ({ ...s, start: r3(s.start), end: r3(s.end) })),
     fixes: scriptFixes || {}, extra: scriptExtra || [],
-    script: scriptInfo,
+    script: scriptInfo, tag: opt.tag,
     _help: 'EDIT THESE: segments (kept source ranges in order, seconds; the only thing that decides the cut), fixes {"<word index in raw.json>": "new text" or ""}, extra [{"text":"Amen.","start":s,"end":s}] in source time for words the transcript missed, hook (a candidate number from the notes, {"lines":[..],"end":seconds}, or null), style (overrides: format/captions/position/color/accent/hook/pace/grade/sound/broll/retakes/stutters/privacy/engine fast|browser), broll (delete one to drop it, [] for none, remove the key to search again), motion (false for no punch-ins or cards; or copy "motion" from assets/plan.json here and delete or retime a zoom or card, times are on the cut timeline; style.graphics minimal|some|heavy sets how many). READ ONLY: source, transcription, removed, suggestions (what Fable did and saw; editing them changes nothing). assets/plan.json is the computed result.',
   };
   writeFileSync(join(dir, 'edit.json'), JSON.stringify(editDoc, null, 2));
@@ -1420,6 +1428,7 @@ function loadEdit(slug) {
 }
 async function rebuild(slug, finalRender = false) {
   const { dir, edit: doc } = loadEdit(slug);
+  if (opt.tag) doc.tag = opt.tag;
   const before = existsSync(join(dir, 'assets/plan.json')) ? JSON.parse(readFileSync(join(dir, 'assets/plan.json'), 'utf8')) : null;
   const result = await build(dir, doc, { quality: finalRender ? (opt.quality === 'draft' ? 'standard' : opt.quality) : opt.quality, render: !opt['no-render'], finalName: finalRender });
   // A rebuild that changed nothing should look like one.
@@ -1908,7 +1917,7 @@ function cleanDisk() {
   log(`cleaned: ${mb(gone + tempSize)} given back${failed ? ` (${failed} files were in use and stayed)` : ''}. Disk free: ${after === null ? 'unknown' : mb(after)}. Every project still rebuilds: node fable.mjs rebuild <slug>`);
 }
 
-export { planCuts, timeline, buildCaptions, hookCandidates, chooseHook, hookGate, insideSilence, untranscribed, layoutFor, readStyle, ruleApplies };
+export { planCuts, hasEndCard, timeline, buildCaptions, hookCandidates, chooseHook, hookGate, insideSilence, untranscribed, layoutFor, readStyle, ruleApplies };
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {

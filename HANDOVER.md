@@ -27,6 +27,9 @@ download, check free disk and memory. Use the GPU encoder (default). Retime with
 Python frame pipes. Never read one input twice in one ffmpeg graph (ENOMEM). `node fable.mjs clean`
 gives disk back.
 
+A second computer can do the edits: `SECOND-COMPUTER.md`. "Edit this on the asus" means that one; its SSH
+name here is `asus`.
+
 ## How the user works
 
 - Talks in English, Tagalog or Taglish. Answer plainly, no editing or coding jargon.

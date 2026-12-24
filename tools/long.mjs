@@ -29,6 +29,13 @@ export function chunkPlan(duration, silences = [], maxLen = 1200) {
   chunks.push({ start: r3(at), end: r3(duration) });
   return chunks;
 }
+// Speech models sometimes time a word before the one it follows. The order of the words is right, so
+// the times give way: where two words overlap they meet in the middle, and every reader that sorts
+// by start keeps the spoken order.
+export function spokenOrder(words) {
+  for (let i = 1; i < words.length; i++) if (words[i].start < words[i - 1].end) { const mid = r3((words[i].start + words[i - 1].end) / 2); words[i - 1].end = Math.max(words[i - 1].start + 0.05, mid); words[i].start = Math.max(words[i].start, words[i - 1].end); words[i].end = Math.max(words[i].end, words[i].start + 0.05); }
+  return words;
+}
 // Words from each chunk, moved to the whole recording's clock and kept in order.
 export function mergeChunks(chunks, lists) {
   const out = [];

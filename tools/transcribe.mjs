@@ -15,7 +15,7 @@ import { readFileSync, writeFileSync, rmSync, existsSync, statSync } from 'node:
 import { dirname, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { chunkPlan, mergeChunks, restorePunctuation } from './long.mjs';
+import { chunkPlan, mergeChunks, restorePunctuation, spokenOrder } from './long.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: opts, positionals: [video] } = parseArgs({
@@ -48,7 +48,7 @@ if (local) {
   run('ffmpeg', ['-y', '-loglevel', 'error', '-i', video, '-vn', '-ac', '1', '-ar', '16000', '-af', LEVEL, leveled]);
   let json;
   try { json = run('python', [join(root, 'tools', 'transcribe_local.py'), leveled, model, prompt]); } finally { rmSync(leveled, { force: true }); }
-  words = JSON.parse(json);
+  words = spokenOrder(JSON.parse(json));
 } else {
   if (!process.env.GROQ_API_KEY) {
     console.error('GROQ_API_KEY is not set. Get a free key at https://console.groq.com/keys and put it in .env, or use --local.');
@@ -71,7 +71,7 @@ if (local) {
       if (res.ok) {
         const body = await res.json();
         // The timed words take their punctuation from the full text, so sentence ends are never lost.
-        const list = restorePunctuation((body.words || []).map((w) => ({ text: w.word.trim(), start: w.start, end: w.end })), body.text);
+        const list = spokenOrder(restorePunctuation((body.words || []).map((w) => ({ text: w.word.trim(), start: w.start, end: w.end })), body.text));
         list.said = body.text || '';
         return list;
       }

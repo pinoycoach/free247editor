@@ -538,6 +538,15 @@ test('style reader: a line is read by its label, as whole words, and the first c
   assert.match(lines, /pace = tight/);
 });
 
+test('words timed out of order keep the order they were spoken in', async () => {
+  const { mergeChunks, spokenOrder } = await import('../tools/long.mjs');
+  const said = () => spokenOrder([W('Your', 30.88, 31.0), W('turn.', 31.0, 31.58), W('Arm', 30.92, 31.82), W('up,', 31.82, 32.24)]);
+  const words = said(), order = ['Your', 'turn.', 'Arm', 'up,'];
+  assert.ok(words.every((w, i) => w.end > w.start && (!i || w.start >= words[i - 1].end)));
+  assert.deepEqual(timeline([{ src0: 0, src1: 40 }], words).words.map((w) => w.text), order);
+  assert.deepEqual(mergeChunks([{ start: 0, end: 40 }], [said()]).map((w) => w.text), order, 'none taken for a repeat across the seam');
+});
+
 test('long recordings: sound split in pauses, pieces joined on one clock, punctuation laid back on', async () => {
   const { chunkPlan, mergeChunks, restorePunctuation } = await import('../tools/long.mjs');
   // Short enough: one piece. Longer: each at most maxLen, cut in the longest pause near the end of each.

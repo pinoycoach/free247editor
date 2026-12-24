@@ -45,7 +45,7 @@ import { cleanTargets, mb, projectKind } from './tools/clean.mjs';
 import { coverCenter, postSheet, screenWords, sentences } from './tools/post.mjs';
 import { detectBeats, gridFromBpm, snapPieces, snapToBeat } from './tools/beats.mjs';
 import { parseStyle, ruleApplies, rulesReport } from './tools/style.mjs';
-import { clipName, findClips } from './tools/long.mjs';
+import { clipName, findClips, spokenOrder } from './tools/long.mjs';
 import { findDraft } from './tools/review.mjs';
 import { measureVoice, voiceChain } from './tools/voice.mjs';
 
@@ -1146,7 +1146,8 @@ async function build(dir, edit, { quality = 'draft', render: doRender = true, fi
   const style = { ...readStyle({ vertical: src.height > src.width, duration: src.duration }), ...(edit.style || {}) };
   validateEdit(edit);
   restoreRaw(dir, edit);
-  const tl = timeline(edit.segments, raw.words || [], edit.fixes || {}, edit.extra || []);
+  // Transcripts saved before the times were repaired get it here.
+  const tl = timeline(edit.segments, spokenOrder(raw.words || []), edit.fixes || {}, edit.extra || []);
   if (tl.dropped.length) log(`${tl.dropped.length} transcript word${tl.dropped.length > 1 ? 's' : ''} fell inside cuts: ${tl.dropped.map((d) => `"${d.text}"@${d.at}s`).join(', ')}`);
   const scriptFile = edit.script?.file && [join(dirname(edit.source.file), edit.script.file)].find((p) => existsSync(p));
   const { hook, candidates } = chooseHook(edit, tl.words, style, scriptFile ? readFileSync(scriptFile, 'utf8') : null);
@@ -1361,9 +1362,8 @@ async function edit(video) {
   if (info.hasAudio) { log(`transcribing (${style.privacy === 'local' ? 'local only' : 'free'})`); ({ transcript, provider } = transcribe(dir, style, names)); }
   else writeFileSync(join(dir, 'assets/raw.json'), JSON.stringify(transcript));
   if (!existsSync(join(dir, 'assets/raw.json'))) writeFileSync(join(dir, 'assets/raw.json'), JSON.stringify(transcript));
-  // Speech models sometimes emit a word out of time order; everything downstream assumes time order.
-  const words = (transcript.words || []).filter((w) => w.text && w.end >= w.start).sort((a, b) => a.start - b.start);
-  for (let i = 1; i < words.length; i++) if (words[i].start < words[i - 1].end) { const mid = r3((words[i].start + words[i - 1].end) / 2); words[i - 1].end = Math.max(words[i - 1].start + 0.05, mid); words[i].start = Math.max(words[i].start, words[i - 1].end); words[i].end = Math.max(words[i].end, words[i].start + 0.05); }
+  // Already in time order: tools/transcribe.mjs repairs the times.
+  const words = (transcript.words || []).filter((w) => w.text && w.end >= w.start);
   // A script beside the video (same name .txt/.md, or --script) is the truth for the words.
   const scriptPath = opt.script || ['.txt', '.md', '.script.txt'].map((e) => source.replace(/\.[^.]+$/, e)).find((p) => existsSync(p)) || null;
   let scriptInfo = null, scriptText = null;
@@ -1755,7 +1755,7 @@ async function clipsCommand(target) {
     if (!done) die(`no transcript, so no clips. ${last.split('\n').filter(Boolean).pop() || ''} Pieces already transcribed are kept; run this again to continue.`);
     rmSync(audio, { force: true });
   }
-  const words = (JSON.parse(readFileSync(transcriptPath, 'utf8')).words || []).filter((w) => w.text && w.end >= w.start).sort((a, b) => a.start - b.start);
+  const words = spokenOrder((JSON.parse(readFileSync(transcriptPath, 'utf8')).words || []).filter((w) => w.text && w.end >= w.start));
   if (!words.length) die('the transcript has no words');
 
   if (opt.cut === undefined) {

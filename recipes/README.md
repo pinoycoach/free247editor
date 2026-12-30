@@ -75,6 +75,11 @@ any line where the face is only a still picture.
 - Transcribe long takes with `--chunk 100`; one piece lost the words after 4 minutes.
 - Order: `build.py`, the autopilot with a script, then `replan.mjs` if needed, `set.mjs`, rebuild.
 
+## clipping: one moment from a podcast as a vertical clip
+
+Not a recipe folder: `tools/clip.py` and the `clipping` skill (`.agents/skills/clipping/SKILL.md`).
+Speaker fills the 9:16 frame, hook plus captions, original sound, a contact sheet with every render.
+
 ## Voices
 
 | Use | Voice | Cost |

@@ -1,5 +1,5 @@
 """One podcast moment from a 16:9 video as a plain 9:16 clip: the speaker fills the frame, a hook
-sits on screen for the first seconds while captions keep running, sound about -14 LUFS, original
+sits on screen for the first seconds while captions keep running, sound about -11 LUFS, original
 speed and frame rate. A 6-frame contact sheet is saved beside every render.
 
     python tools/clip.py <video> --start 18:20 --end 18:52.43 --hook "Line one / line two" --preset podcast-clip
@@ -200,10 +200,10 @@ def main(argv):
 
     # trim in the filters: a seek (-ss) into a copied section drops the first 0.7 s of sound
     # shortcut: a whole episode is decoded from its start up to the moment, slow; pull only the section first
-    atrim = f"atrim=start={start}:duration={length:.4f},asetpts=PTS-STARTPTS"
+    atrim = f"atrim=start={start}:duration={length:.4f},asetpts=PTS-STARTPTS,acompressor=threshold=-18dB:ratio=3:attack=5:release=120"  # evens the voice, so the turn-up is not eaten by the limiter
     r = subprocess.run(["ffmpeg", "-hide_banner", "-t", str(start + length), "-i", src, "-vn", "-af", f"{atrim},ebur128", "-f", "null", "-"],
                        capture_output=True, text=True, check=True)
-    gain = round(-14 - float(re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr)[-1]), 1)
+    gain = round(-10 - float(re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr)[-1]), 1)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         hook.save(f"{tmp}/hook.png")

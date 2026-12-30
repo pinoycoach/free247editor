@@ -34,7 +34,7 @@ header of `tools/clip.py`.
 - **Captions.** `phrase`: up to 2 lines of 32 characters, split at sentence ends and pauses. `word`:
   short lines with the spoken word in yellow. White with a dark outline, no boxes. They stop at the
   last full sentence in the clip.
-- **Sound.** The original, turned up to about -14 LUFS. No music, no effects.
+- **Sound.** The original, lightly levelled and turned up; it lands near -11 LUFS (the user found -14 too soft). No music, no effects.
 
 ## Check before showing it
 

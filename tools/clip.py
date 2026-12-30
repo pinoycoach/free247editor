@@ -5,7 +5,7 @@ speed and frame rate. A 6-frame contact sheet is saved beside every render.
     python tools/clip.py <video> --start 18:20 --end 18:52.43 --hook "Line one / line two" --preset podcast-clip
 
     --crop center|face|<x>     center (default), face (held on the biggest face, per camera shot), or a left edge in px
-    --captions word|phrase     word (default): short lines, the spoken word in yellow. phrase: up to 2 lines of 32 characters
+    --captions word|phrase     word (default): short lines, the spoken word in yellow. phrase: up to 2 lines of 26 characters, the spoken word in yellow
     --preset podcast-clip      English, face crop, phrase captions, hook for 2.5 s
     --words file.json          word times ({words: [{text, start, end}]}); default <video>.json, made with transcribe.mjs
     --out file.mp4             default outbox/<video name>-clip-v<N>.mp4
@@ -26,7 +26,7 @@ BOLD = next((f for f in ("C:/Windows/Fonts/arialbd.ttf", "/usr/share/fonts/truet
                          "/System/Library/Fonts/Supplemental/Arial Bold.ttf") if Path(f).exists()), None)
 PRESETS = {"podcast-clip": dict(crop="face", captions="phrase", language="en", hook_secs=2.5)}
 WHITE, YELLOW = (255, 255, 255), (255, 222, 66)
-CAPTION_Y, STRIP_H = 1370, 170  # the caption strip: lower third, clear of the bottom 15%
+CAPTION_Y, STRIP_H = 1370, 190  # the caption strip: lower third, clear of the bottom 15%
 
 
 def secs(s):
@@ -176,20 +176,17 @@ def main(argv):
         print(f"CHECK: the chin reaches {chin:.0f} px, the captions start at {CAPTION_Y}")
 
     # one caption strip per frame
-    lines_max = dict(max_chars=32, max_lines=2) if a.captions == "phrase" else dict(max_chars=22, max_lines=1)
+    lines_max = dict(max_chars=26, max_lines=2) if a.captions == "phrase" else dict(max_chars=22, max_lines=1)
     words = [dict(w_, start=w_["start"] - start, end=w_["end"] - start) for w_ in load_words(a) if start - 0.05 <= w_["start"] < start + length]
     ends = [i for i, w_ in enumerate(words) if w_["text"].strip()[-1:] in ".?!"]
     if ends:  # the clip ends on a full thought: no first words of the next sentence
         words = words[:ends[-1] + 1]
     strips = [None] * frames
     for ph in phrases(words, **lines_max):
-        if a.captions == "phrase":
-            states = [(ph["start"], ph["end"], None)]
-        else:
-            times = [t for _, t in ph["words"]]
-            states = [(t, times[i + 1] if i + 1 < len(times) else ph["end"], i) for i, t in enumerate(times)]
+        times = [t for _, t in ph["words"]]
+        states = [(t, times[i + 1] if i + 1 < len(times) else ph["end"], i) for i, t in enumerate(times)]
         for t0, t1, lit in states:
-            strip = draw(ph["lines"], 56 if a.captions == "phrase" else 69, lit, STRIP_H).tobytes()
+            strip = draw(ph["lines"], 66 if a.captions == "phrase" else 69, lit, STRIP_H).tobytes()
             for n in range(max(0, round(t0 * fps)), min(frames, round(t1 * fps))):
                 strips[n] = strip
     blank = bytes(1080 * STRIP_H * 4)
@@ -200,7 +197,8 @@ def main(argv):
 
     # trim in the filters: a seek (-ss) into a copied section drops the first 0.7 s of sound
     # shortcut: a whole episode is decoded from its start up to the moment, slow; pull only the section first
-    atrim = f"atrim=start={start}:duration={length:.4f},asetpts=PTS-STARTPTS,acompressor=threshold=-18dB:ratio=3:attack=5:release=120"  # evens the voice, so the turn-up is not eaten by the limiter
+    atrim = f"atrim=start={start}:duration={length:.4f},asetpts=PTS-STARTPTS,highpass=f=110,bass=g=-5:f=250,equalizer=f=3000:t=q:w=1:g=4,acompressor=threshold=-18dB:ratio=3:attack=5:release=120"
+    # ^ a deep voice measures loud but a phone speaker plays little under 400 Hz: thin the lows, lift the consonants, even it out
     r = subprocess.run(["ffmpeg", "-hide_banner", "-t", str(start + length), "-i", src, "-vn", "-af", f"{atrim},ebur128", "-f", "null", "-"],
                        capture_output=True, text=True, check=True)
     gain = round(-10 - float(re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr)[-1]), 1)

@@ -11,7 +11,7 @@
 // Files every rebuild rewrites, by project kind. Paths are relative to the project, forward slashes.
 const REBUILT = {
   edit: [/^assets\/(footage|footage-horizontal|footage-primary|proxy)\.mp4$/, /^assets\/(voice|mix)\.wav$/, /^assets\/captions\.ass$/, /^assets\/review-(open|shots)\.png$/,
-    /^assets\/sfx\/[^/]+\.wav$/, /^assets\/fonts\/[^/]+\.ttf$/, /^assets\/broll\/b\d+-\d+x\d+\.mp4$/, /^assets\/[^/]+\.filter$/],
+    /^assets\/sfx\/[^/]+\.wav$/, /^assets\/fonts\/[^/]+\.ttf$/, /^assets\/broll\/b(\d+|-.+)-\d+x\d+\.mp4$/, /^assets\/[^/]+\.filter$/],
   caption: [/^assets\/cap\d+\.png$/, /^assets\/tag\.png$/, /^assets\/cards\.json$/, /^assets\/review-shots\.png$/, /^assets\/[^/]+\.filter$/],
   stitch: [/^assets\/caption\.ttf$/, /^assets\/review-shots\.png$/],
   hand: [],

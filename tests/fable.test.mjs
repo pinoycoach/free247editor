@@ -289,7 +289,7 @@ test('clean: only what a rebuild writes again goes; the working copy goes only w
   const f = (path, size = 100) => ({ path, size });
   const files = [f('edit.json'), f('index.html'), f('assets/raw.mp4', 5000), f('assets/raw.json'), f('assets/plan.json'), f('assets/face.json'),
     f('assets/footage.mp4', 3000), f('assets/voice.wav'), f('assets/mix.wav'), f('assets/proxy.mp4'), f('assets/captions.ass'), f('assets/review-open.png'),
-    f('assets/sfx/pop.wav'), f('assets/fonts/Montserrat-Bold.ttf'), f('assets/broll/pexels-123.mp4'), f('assets/broll/b0-1080x1920.mp4'), f('assets/broll/ledger.json'),
+    f('assets/sfx/pop.wav'), f('assets/fonts/Montserrat-Bold.ttf'), f('assets/broll/pexels-123.mp4'), f('assets/broll/b0-1080x1920.mp4'), f('assets/broll/b-pexels-123-2s-1080x1920.mp4'), f('assets/broll/ledger.json'),
     f('renders/talk-v2.mp4'), f('renders/talk-final.mp4'), f('renders/archive/old.mp4'), f('assets/my-own-graphic.png')];
   const delivered = new Set(['talk-final.mp4']);
   const paths = (r) => r.remove.map((x) => x.path).sort();
@@ -297,7 +297,7 @@ test('clean: only what a rebuild writes again goes; the working copy goes only w
   // Kept: every decision and measurement, the hand-edited page, B-roll downloads, a render that is
   // not in the outbox, and files Fable does not recognize.
   for (const keep of ['edit.json', 'index.html', 'assets/raw.json', 'assets/plan.json', 'assets/face.json', 'assets/broll/pexels-123.mp4', 'assets/broll/ledger.json', 'renders/talk-v2.mp4', 'renders/archive/old.mp4', 'assets/my-own-graphic.png']) assert.ok(!paths(done).includes(keep), keep);
-  for (const gone of ['assets/raw.mp4', 'assets/footage.mp4', 'assets/voice.wav', 'assets/mix.wav', 'assets/proxy.mp4', 'assets/captions.ass', 'assets/review-open.png', 'assets/sfx/pop.wav', 'assets/fonts/Montserrat-Bold.ttf', 'assets/broll/b0-1080x1920.mp4', 'renders/talk-final.mp4']) assert.ok(paths(done).includes(gone), gone);
+  for (const gone of ['assets/raw.mp4', 'assets/footage.mp4', 'assets/voice.wav', 'assets/mix.wav', 'assets/proxy.mp4', 'assets/captions.ass', 'assets/review-open.png', 'assets/sfx/pop.wav', 'assets/fonts/Montserrat-Bold.ttf', 'assets/broll/b0-1080x1920.mp4', 'assets/broll/b-pexels-123-2s-1080x1920.mp4', 'renders/talk-final.mp4']) assert.ok(paths(done).includes(gone), gone);
   // The original is gone: the working copy is the only copy, so it stays and the notes say why.
   const orphan = cleanTargets(files, { kind: 'edit', delivered, sourceExists: false, settled: true });
   assert.ok(!paths(orphan).includes('assets/raw.mp4') && /only copy/.test(orphan.notes.join(' ')));

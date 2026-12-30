@@ -8,7 +8,7 @@
 //   node fable.mjs final <slug>                      standard-quality render to outbox/<slug>-final.mp4
 //   node fable.mjs stitch <folder> [--caption "..."] [--sub "2.7-4.04 line"] [--tag AI-generated] [--final]
 //       Finished clips joined in order with hard cuts, their own audio, one fixed caption; nothing re-timed.
-//       --sub (repeatable) adds a small timed line under the caption; it is kept for later runs, --sub "" clears.
+//       --sub (repeatable) adds a small timed line under the caption. Caption, tag and lines are kept for later runs; --caption "" and --sub "" clear.
 //   node fable.mjs caption <video|slug> [--lines captions.txt] [--tag AI-generated] [--final]
 //       Written captions on a clip, each at its own time (emoji, title cards, accent words); nothing is
 //       transcribed or cut. The lines come from <video name>.captions.txt beside the video, or --lines.
@@ -285,9 +285,10 @@ function detectSilenceAdaptive(file, words, gapMin = 0.42) {
   }
   return last;
 }
-// Snap near-misses of known names to their spelling: "Phe" -> "Phi", "Stevie" stays (too far).
+// Snap near-misses of known names to their spelling: "Stevi" -> "Stevie". Short names are left to the
+// speech model's prompt: one letter away from "Ben" or "Dale" is an ordinary word ("pen", "sale").
 function applyNames(words, names) {
-  const canon = names.flatMap((n) => n.split(/\s+/)).filter((w) => w.length >= 3);
+  const canon = names.flatMap((n) => n.split(/\s+/)).filter((w) => w.length >= 5);
   if (!canon.length) return 0;
   const dist = (a, b) => { if (Math.abs(a.length - b.length) > 1) return 9; let d = 0, i = 0, j = 0; while (i < a.length && j < b.length) { if (a[i] === b[j]) { i++; j++; } else { d++; if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; } } } return d + (a.length - i) + (b.length - j); };
   let n = 0;
@@ -947,8 +948,9 @@ function prepareBroll(dir, broll, lay) {
   const files = [];
   if (!broll.length) return files;
   mkdirSync(join(dir, 'assets/broll'), { recursive: true });
-  broll.forEach((b, i) => {
-    const out = `assets/broll/b${i}-${lay.w}x${lay.h}.mp4`;
+  broll.forEach((b) => {
+    // Named by the clip, not its place in the list: deleting one from edit.json must not shift the rest.
+    const out = `assets/broll/b-${parse(b.src).name}-${b.duration}s-${lay.w}x${lay.h}.mp4`;
     if (!existsSync(join(dir, out))) {
       ff(['-ss', '0.5', '-t', String(b.duration + 0.2), '-i', `assets/broll/${b.src}`, '-an', '-vf', `fps=${FPS},scale=${lay.foot.w}:${lay.foot.h}:force_original_aspect_ratio=increase:flags=lanczos,crop=${lay.foot.w}:${lay.foot.h},setsar=1,format=yuv420p`, '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-movflags', '+faststart', out], dir);
     }
@@ -1336,6 +1338,7 @@ async function edit(video) {
   const source = resolve(video);
   if (!existsSync(source)) die(`not found: ${source}`);
   const slug = opt.slug || slugify(basename(source));
+  if (existsSync(join(projects, slug))) die(`there is already a project "${slug}", and a new edit would replace it. Change it with: node fable.mjs rebuild ${slug}. For a new edit, pick another name: --slug ${slug}-2`);
   log(`editing ${basename(source)} as ${slug}`);
   const info = probe(source);
   const style = readStyle({ vertical: info.height > info.width, duration: info.duration });
@@ -1462,13 +1465,16 @@ function stitch(folder) {
     || names.find((n) => /\.(txt|md)$/i.test(n) && /caption|^\s*\d+[).]\s*\d/im.test(text(n)));
   const brief = briefFile ? parseBrief(text(briefFile)) : { clips: [], caption: null, ai: false };
   const { order, by, skipped } = orderClips(clips, brief.clips);
-  const caption = opt.caption ?? brief.caption;
-  // House rule: AI-made footage carries a tag on every frame.
-  const tag = opt.tag || (brief.ai || clips.some((c) => /higgsfield|kling|veo|sora|ai[-_ ]generated/i.test(c.name)) ? 'AI-generated' : null);
-  const style = readStyle();
-
   const slug = opt.slug || nameSlug(src, 'stitch');
   const dir = join(projects, slug);
+  // What an earlier run was told (caption, tag, timed lines) holds for this one too, so --final matches the draft.
+  sameSource(join(dir, 'stitch.json'), src, slug);
+  const prev = existsSync(join(dir, 'stitch.json')) ? JSON.parse(readFileSync(join(dir, 'stitch.json'), 'utf8')) : {};
+  const caption = opt.caption ?? brief.caption ?? prev.caption;
+  // House rule: AI-made footage carries a tag on every frame.
+  const tag = opt.tag || prev.tag || (brief.ai || clips.some((c) => /higgsfield|kling|veo|sora|ai[-_ ]generated/i.test(c.name)) ? 'AI-generated' : null);
+  const style = readStyle();
+
   mkdirSync(join(dir, 'assets'), { recursive: true });
   const { w: W, h: H } = stitchFrame(order[0].width, order[0].height);
   const fps = frameRate(order[0].path);
@@ -1478,7 +1484,6 @@ function stitch(folder) {
   if (tag) writeFileSync(join(dir, 'assets/tag.txt'), tag);
   // Timed lines under the caption ("start-end text"), e.g. a word the clip's voice swallows. Kept in
   // stitch.json so a later run (--final) draws them too.
-  const prev = existsSync(join(dir, 'stitch.json')) ? JSON.parse(readFileSync(join(dir, 'stitch.json'), 'utf8')) : {};
   const subs = opt.sub ? opt.sub.filter((s) => s.trim()).map((s) => {
     const m = s.match(/^\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)[\s:]+(.+)$/);
     if (!m) die(`--sub wants "start-end text", got: ${s}`);
@@ -1571,6 +1576,7 @@ function captionVideo(target) {
   const slug = opt.slug || prev?.slug || nameSlug(source, 'captioned');
   const dir = join(projects, slug);
   sameSource(join(dir, 'caption.json'), source, slug);
+  const saved = existsSync(join(dir, 'caption.json')) ? JSON.parse(readFileSync(join(dir, 'caption.json'), 'utf8')) : prev;
   mkdirSync(join(dir, 'assets'), { recursive: true });
   // The lines: --lines, or <video>.captions.txt beside the video, or the copy kept in the project.
   const kept = join(dir, 'captions.txt');
@@ -1630,7 +1636,7 @@ function captionVideo(target) {
   const tallest = Math.max(...cards.map((c) => c.lines.length * size * c.scale * 1.2));
   const center = captionCenter(script.position, face, tallest / H, W > H);
   // House rule: AI-made footage carries a tag on every frame (skip it when the clip already shows one).
-  const tag = opt.tag || script.tag || prev?.tag || null;
+  const tag = opt.tag || script.tag || saved?.tag || prev?.tag || null;
   if (tag) cards.push({ out: 'assets/tag.png', lines: [tag], scale: 0.36, x: W - Math.round(W * 0.03), y: Math.round(H * 0.13), anchor: 'ne' });
   writeFileSync(join(dir, 'assets/cards.json'), JSON.stringify({
     W, H, centerY: Math.round(center * H), maxW: Math.round(W * 0.9), size, color: style.color, accent: style.accent,
@@ -1805,6 +1811,7 @@ async function clipsCommand(target) {
     made.push(file);
   }
   if (!opt.edit) return log(`${made.length} clip${made.length > 1 ? 's' : ''} in inbox/. Edit one with: node fable.mjs edit "inbox/${basename(made[0])}" (or add --edit to do them all now)`);
+  delete opt.slug; // that name is the recording's; each clip gets its own project
   for (const file of made) await edit(file);
 }
 
@@ -1821,12 +1828,13 @@ function watch() {
   const tick = async () => {
     if (busy) return;
     busy = true;
-    try { await scan(); } finally { busy = false; }
+    try { await scan(); } catch (e) { log(`watch: ${e.message}; trying again`); } finally { busy = false; }
   };
   const scan = async () => {
     for (const name of readdirSync(inbox)) {
       if (!VIDEO_EXT.has(extname(name).toLowerCase())) continue;
-      const p = join(inbox, name), st = statSync(p);
+      const p = join(inbox, name), st = statSync(p, { throwIfNoEntry: false });
+      if (!st) continue; // moved or deleted while another video was being edited
       const key = `${name}|${st.size}|${Math.round(st.mtimeMs)}`;
       if (state.done[key]) continue;
       const prev = seen.get(name);
@@ -1917,7 +1925,7 @@ function cleanDisk() {
   log(`cleaned: ${mb(gone + tempSize)} given back${failed ? ` (${failed} files were in use and stayed)` : ''}. Disk free: ${after === null ? 'unknown' : mb(after)}. Every project still rebuilds: node fable.mjs rebuild <slug>`);
 }
 
-export { planCuts, hasEndCard, timeline, buildCaptions, hookCandidates, chooseHook, hookGate, insideSilence, untranscribed, layoutFor, readStyle, ruleApplies };
+export { applyNames, prepareBroll, planCuts, hasEndCard, timeline, buildCaptions, hookCandidates, chooseHook, hookGate, insideSilence, untranscribed, layoutFor, readStyle, ruleApplies };
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {

@@ -1,5 +1,5 @@
 """One podcast moment from a 16:9 video as a plain 9:16 clip: the speaker fills the frame, a hook
-sits on screen for the first seconds while captions keep running, sound about -11 LUFS, original
+sits on screen for the first seconds while captions keep running, sound about -9.5 LUFS, original
 speed and frame rate. A 6-frame contact sheet is saved beside every render.
 
     python tools/clip.py <video> --start 18:20 --end 18:52.43 --hook "Line one / line two" --preset podcast-clip
@@ -201,7 +201,7 @@ def main(argv):
     # ^ a deep voice measures loud but a phone speaker plays little under 400 Hz: thin the lows, lift the consonants, even it out
     r = subprocess.run(["ffmpeg", "-hide_banner", "-t", str(start + length), "-i", src, "-vn", "-af", f"{atrim},ebur128", "-f", "null", "-"],
                        capture_output=True, text=True, check=True)
-    gain = round(-10 - float(re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr)[-1]), 1)
+    gain = round(-8 - float(re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr)[-1]), 1)
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         hook.save(f"{tmp}/hook.png")

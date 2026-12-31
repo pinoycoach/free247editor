@@ -212,7 +212,7 @@ def main(argv):
              f"[0:v]trim=start={start}:duration={length:.4f},setpts=PTS-STARTPTS,crop={cw}:{h}:'{crop}':0,scale=1080:1920:flags=lanczos,setsar=1[v];"
              f"[v][1:v]overlay=0:{y}:enable='lt(n,{round(a.hook_secs * fps)})'[h];[h][2:v]overlay=0:{CAPTION_Y}[o]",
              "-map", "[o]", "-map", "0:a",
-             "-af", f"{atrim},volume={gain}dB,aresample=192000,alimiter=limit=0.8:level=0:attack=5:release=80,aresample=48000",
+             "-af", f"{atrim},volume={gain}dB,aresample=192000,alimiter=limit=0.89:level=0:attack=5:release=80,aresample=48000",
              "-c:a", "aac", "-b:a", "256k", "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p",
              "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
              "-movflags", "+faststart", "-t", f"{length:.4f}", str(out)], stdin=subprocess.PIPE)

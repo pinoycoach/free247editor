@@ -181,6 +181,9 @@ def main(argv):
     ends = [i for i, w_ in enumerate(words) if w_["text"].strip()[-1:] in ".?!"]
     if ends:  # the clip ends on a full thought: no first words of the next sentence
         words = words[:ends[-1] + 1]
+    if words:  # a clip that opens mid-sentence still starts with a capital
+        t = words[0]["text"].strip()
+        words[0]["text"] = t[:1].upper() + t[1:]
     strips = [None] * frames
     for ph in phrases(words, **lines_max):
         times = [t for _, t in ph["words"]]

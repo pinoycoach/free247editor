@@ -15,6 +15,8 @@
 //   node fable.mjs watch [--every 5] [--once]       24/7: edit every new video that lands in inbox/
 //   node fable.mjs clips <long video|slug> [--count 6] [--min 20] [--max 75]   a live or a podcast: the stretches that stand on their own as shorts
 //   node fable.mjs clips <slug> --cut 1,3 [--edit]   cut those out into inbox/ (and edit each one)
+//   node fable.mjs podcast <video> --transcript scribe.json --plan clips_plan.json [--out outbox/podcast] [--captions word|subtitles]
+//       16:9 multi-camera podcast or webinar: shot-aware 9:16 crop, phrase captions, a hook for the whole clip, -14 LUFS
 //   node fable.mjs beats <song or video>             the tempo and where the beats fall (for cutting and captioning to music)
 //   node fable.mjs post <slug|video.mp4> [--cover-at 12.5] [--title "Line one / line two"]   cover image and post sheet; made with every final
 //   node fable.mjs check <slug|video.mp4>            the draft check on its own: sound, black frames, text against the app buttons and the face
@@ -48,6 +50,7 @@ import { parseStyle, ruleApplies, rulesReport } from './tools/style.mjs';
 import { clipName, findClips } from './tools/long.mjs';
 import { findDraft } from './tools/review.mjs';
 import { measureVoice, voiceChain } from './tools/voice.mjs';
+import { runPodcast } from './tools/podcast.mjs';
 
 const FPS = 30;
 const root = dirname(fileURLToPath(import.meta.url));
@@ -73,6 +76,7 @@ const { values: opt, positionals } = parseArgs({
     sub: { type: 'string', multiple: true }, lines: { type: 'string' },
     apply: { type: 'boolean' }, count: { type: 'string' }, min: { type: 'string' }, max: { type: 'string' }, cut: { type: 'string' }, edit: { type: 'boolean' }, chunk: { type: 'string' }, 'no-check': { type: 'boolean' }, 'no-post': { type: 'boolean' }, 'cover-at': { type: 'string' }, title: { type: 'string' }, days: { type: 'string', default: '3' }, all: { type: 'boolean' },
     'dry-run': { type: 'boolean' }, model: { type: 'string' },
+    transcript: { type: 'string' }, plan: { type: 'string' }, out: { type: 'string' }, captions: { type: 'string' },
   },
 });
 const [command, target] = positionals;
@@ -1931,6 +1935,17 @@ if (isMain) {
     case 'status': status(); break;
     case 'rules': console.log(rulesReport(loadStyle()).join('\n')); break;
     case 'clips': if (!target) die('usage: node fable.mjs clips <long video|slug> [--cut 1,3]'); await clipsCommand(target); break;
+    case 'podcast': {
+      if (!target || !opt.transcript || !opt.plan) die('usage: node fable.mjs podcast <video> --transcript scribe.json --plan clips_plan.json [--out outbox/podcast] [--captions word|subtitles]');
+      const style = existsSync(join(root, 'my-style.md')) ? readStyle() : { captions: 'word' };
+      const captionsStyle = opt.captions || (style.captions === 'subtitles' ? 'subtitles' : 'word');
+      const outDir = resolve(opt.out || join(outbox, 'podcast'));
+      try {
+        const result = await runPodcast({ source: resolve(target), transcriptPath: resolve(opt.transcript), planPath: resolve(opt.plan), outDir, captionsStyle, log });
+        log(`podcast clips: ${result.outDir}`);
+      } catch (e) { die(e.message); }
+      break;
+    }
     case 'beats': {
       if (!target) die('usage: node fable.mjs beats <song or video>');
       try {

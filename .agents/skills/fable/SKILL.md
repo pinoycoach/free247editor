@@ -14,7 +14,7 @@ editing or coding terms. Run every command from the repo root unless a step says
 | Path | What it is |
 | --- | --- |
 | `setup.mjs` | One-time setup. Safe to re-run. |
-| `fable.mjs` | The autopilot: `edit`, `rebuild`, `final`, `stitch`, `caption`, `clips`, `beats`, `post`, `check`, `watch`, `status`, `rules`, `clean`, `review`. |
+| `fable.mjs` | The autopilot: `edit`, `rebuild`, `final`, `stitch`, `caption`, `clips`, `podcast`, `beats`, `post`, `check`, `watch`, `status`, `rules`, `clean`, `review`. |
 | `tools/transcribe.mjs` | Free word-level transcription (Groq, or `--local` faster-whisper). |
 | `tools/review.mjs` | Opt-in draft review by Gemini (`node fable.mjs review <slug>`). |
 | `tools/remote.mjs` | Runs an edit on a second computer and brings the draft back (`SECOND-COMPUTER.md`). |
@@ -252,6 +252,12 @@ Then `node fable.mjs clips <slug> --cut 1,3` (or `--cut all`) cuts the chosen on
 `inbox/` as ordinary videos, and `--edit` edits each one right away: cuts, captions, motion,
 draft check, exactly like any short. Keep the recording where it is until the clips are final;
 the clips in `inbox/` are the originals their projects rebuild from.
+
+A 16:9 multi-camera podcast or webinar that already has a speaker-labeled transcript and a
+clips plan is a different job: `node fable.mjs podcast <video> --transcript scribe.json --plan clips_plan.json`.
+That writes ready-to-post 9:16 clips (shot-aware crop, phrase captions, full-length hook,
+-14 LUFS) plus a contact sheet and JSON report per clip. Do not run `edit` on the landscape
+episode: landscape footage would sit in a small band.
 
 Any transcript now recovers its own punctuation: when the model stops ending sentences (it
 happens after long pauses, and then runs on to the end of the file), that stretch is transcribed

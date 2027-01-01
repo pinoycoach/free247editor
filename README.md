@@ -80,6 +80,36 @@ it by name: `/fable` in Claude Code and Cursor, `$fable` in Codex.
 Vertical 9:16 for Reels, TikTok, and Shorts by default. Ask for a horizontal version for
 YouTube and it gets its own framing and text placement.
 
+## Podcast clips
+
+One command takes a 16:9 multi-camera podcast or webinar, a word-level speaker-labeled
+transcript (ElevenLabs Scribe JSON, or any `{ words: [{ text, start, end, speaker_id }] }`),
+and a clips plan, and writes five ready-to-post vertical clips:
+
+```bash
+node fable.mjs podcast inbox/episode.mp4 --transcript inbox/episode.scribe.json --plan inbox/clips_plan.json --out outbox/podcast
+```
+
+The plan is a JSON list of `{ "id", "start", "end", "hook" }` in seconds. Optional `ranges`
+cuts an aside out of a clip; optional `speaker` names who the ending belongs to.
+
+Each clip is 1080x1920 H.264/AAC, with a contact sheet (`<id>-contact.jpg`) and a JSON report
+(`<id>.json`: refined times, crop decisions, captions, loudness). Camera cuts are detected
+first; each shot is classed as a single of the left speaker, a single of the right speaker, or
+a wide two-shot; singles keep one crop, wides follow the active speaker with smoothing. The
+picture is never frozen. Each clip window is seeked directly, so render time follows clip
+length. Captions break on punctuation and pauses, at most two lines of about
+two to five words, drop the other speaker's backchannels ("Yeah."), and leave fillers and
+stutters out of the text. `--captions subtitles`
+keeps sentence case; otherwise captions follow the style default and go uppercase. An optional
+hook stays on screen for the whole clip. Ends land at most 0.2 s after the chosen speaker's
+last word and before the next speaker starts; starts snap to a sentence start. Sound is
+mastered to -14 LUFS integrated, true peak at most -1 dBTP. Needs OpenCV
+(`pip install opencv-python-headless`). Analysis runs only on the planned windows.
+
+`node fable.mjs clips` still finds candidate moments in a long recording; `podcast` renders a
+plan you already have.
+
 ## What it does
 
 | | |
@@ -101,6 +131,7 @@ YouTube and it gets its own framing and text placement.
 | Share | A `Copy to: <folder>` rule mirrors every draft, final, and notes file to a synced Drive folder or shared drive |
 | Motion | With "Graphics: some" (or heavy) in your style, drafts get punch-in zooms on the lines that carry weight, number callouts ("24 DAYS") and step labels for counted lists, all planned from your own words and drawn by FFmpeg in seconds |
 | Long recordings | `node fable.mjs clips <live or podcast>` transcribes a recording of any length in pieces and lists the stretches that stand on their own as shorts, each with why it was picked; `--cut 1,3 --edit` cuts those out and edits them |
+| Podcast clips | `node fable.mjs podcast <video> --transcript scribe.json --plan clips_plan.json` turns a 16:9 multi-camera podcast or webinar into ready-to-post 9:16 clips: shot-aware speaker crop, phrase captions, a hook that stays up, clean endings, -14 LUFS |
 | Rules you can check | Style and rules are read by label ("Pace: tight", "Caption position: lower third"), whole words only; `node fable.mjs rules` shows what every line was read as and which lines the autopilot does not use |
 | Beat | `node fable.mjs beats <song>` finds the tempo and the beats on your own computer; a captions file with `beat:` and `keep:` cuts a clip down so every cut and caption lands on the beat of the song you will add in the app |
 | Post package | Every final comes with a cover image (the sharpest frame with your face in it, your hook as the title) and a post sheet: caption options from your own words, hashtags from what the video keeps coming back to, and a before-you-post list |

@@ -2,7 +2,7 @@
 // Free word-level transcription in the format Herk Edit Kit's cutting tools expect:
 // { text, audio_duration_secs, words: [{ text, start, end }] }, written beside the video.
 //
-//   node tools/transcribe.mjs <video> [--local] [--model large-v3] [--chunk 1200]
+//   node tools/transcribe.mjs <video> [--local] [--model large-v3] [--chunk 1200] [--language en]
 //
 // Default: Groq whisper-large-v3 (free key from console.groq.com, GROQ_API_KEY in .env).
 // --local: faster-whisper on this computer (needs Python and `pip install faster-whisper`).
@@ -20,9 +20,9 @@ import { chunkPlan, mergeChunks, restorePunctuation } from './long.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: opts, positionals: [video] } = parseArgs({
   allowPositionals: true,
-  options: { local: { type: 'boolean' }, model: { type: 'string', default: 'large-v3' }, prompt: { type: 'string', default: '' }, chunk: { type: 'string', default: '1200' } },
+  options: { local: { type: 'boolean' }, model: { type: 'string', default: 'large-v3' }, prompt: { type: 'string', default: '' }, language: { type: 'string', default: '' }, chunk: { type: 'string', default: '1200' } },
 });
-const { local, model, prompt } = opts;
+const { local, model, prompt, language } = opts;
 if (!video || !existsSync(video)) {
   console.error('Usage: node tools/transcribe.mjs <video> [--local] [--model large-v3] [--prompt "names, brand words"]');
   process.exit(1);
@@ -47,7 +47,7 @@ if (local) {
   const leveled = join(dir, `${name}.transcribe.wav`);
   run('ffmpeg', ['-y', '-loglevel', 'error', '-i', video, '-vn', '-ac', '1', '-ar', '16000', '-af', LEVEL, leveled]);
   let json;
-  try { json = run('python', [join(root, 'tools', 'transcribe_local.py'), leveled, model, prompt]); } finally { rmSync(leveled, { force: true }); }
+  try { json = run('python', [join(root, 'tools', 'transcribe_local.py'), leveled, model, prompt, language]); } finally { rmSync(leveled, { force: true }); }
   words = JSON.parse(json);
 } else {
   if (!process.env.GROQ_API_KEY) {
@@ -63,6 +63,7 @@ if (local) {
       const form = new FormData();
       form.append('file', new Blob([readFileSync(file)]), 'audio.mp3');
       form.append('model', 'whisper-large-v3');
+      if (language) form.append('language', language);
       form.append('response_format', 'verbose_json');
       form.append('timestamp_granularities[]', 'word');
       // Names and brand words steer the decoder (Whisper's prompt). Free, and it fixes "Stevie" for "Phi Phi".

@@ -97,17 +97,18 @@ test('fillers and stutters leave captions, deliberate repeats stay', () => {
     W('ship', 0.42, 0.6, 'speaker_1'),
     W('messy.', 0.62, 0.9, 'speaker_1'),
     W('you', 1.0, 1.12, 'speaker_1'),
-    W('know', 1.14, 1.3, 'speaker_1'),
+    W('know,', 1.14, 1.3, 'speaker_1'),
     W('building,', 1.5, 1.7, 'speaker_1'),
     W('building,', 1.72, 1.9, 'speaker_1'),
     W('building.', 1.92, 2.2, 'speaker_1'),
-    W('enthus-', 2.4, 2.6, 'speaker_1'),
-    W('And,', 2.8, 2.95, 'speaker_1'),
+    W('enthus-', 2.4, 2.55, 'speaker_1'),
+    W('enthusiasts,', 2.56, 2.9, 'speaker_1'),
+    W('And,', 2.95, 3.05, 'speaker_1'),
     W('and', 2.97, 3.1, 'speaker_1'),
     W('ship.', 3.12, 3.4, 'speaker_1'),
   ];
   const cleaned = cleanCaptionWords(words).map((w) => w.text);
-  assert.deepEqual(cleaned, ['ship', 'messy.', 'building,', 'building,', 'building.', 'And,', 'ship.']);
+  assert.deepEqual(cleaned, ['ship', 'messy.', 'building,', 'building,', 'building.', 'enthusiasts,', 'And,', 'ship.']);
   const caps = phraseCaptions(words, { captionsStyle: 'subtitles' });
   const text = caps.map((c) => c.text).join(' ');
   assert.equal(/\bUH\b/i.test(text), false);
@@ -128,6 +129,26 @@ test('fillers and stutters leave captions, deliberate repeats stay', () => {
   for (const c of lot) {
     if (c.lines.length === 2) assert.equal(/\b(A|AN|THE|OF|TO|FOR|AND)$/.test(c.lines[0]), false, c.lines.join(' / '));
   }
+});
+
+test('caption cleanup keeps hyphenated content words', () => {
+  const words = [
+    W('agents', 0, 0.3, 'speaker_1'),
+    W('themselves-', 0.32, 0.7, 'speaker_1'),
+    W('have', 0.9, 1.1, 'speaker_1'),
+    W('agency-', 1.12, 1.5, 'speaker_1'),
+    W('and', 1.7, 1.85, 'speaker_1'),
+    W('their', 1.87, 2.05, 'speaker_1'),
+    W('messy', 2.07, 2.3, 'speaker_1'),
+    W('song-', 2.32, 2.7, 'speaker_1'),
+    W('75', 2.9, 3.1, 'speaker_1'),
+    W('different-"', 3.12, 3.4, 'speaker_1'),
+    W('w-', 3.6, 3.7, 'speaker_1'),
+    W('and', 3.72, 3.85, 'speaker_1'),
+    W('the', 3.87, 4.0, 'speaker_1'),
+  ];
+  const cleaned = cleanCaptionWords(words).map((w) => w.text);
+  assert.deepEqual(cleaned, ['agents', 'themselves', 'have', 'agency', 'and', 'their', 'messy', 'song', '75', 'different', 'and', 'the']);
 });
 
 test('hook stays at the top unless most faces would be covered', () => {

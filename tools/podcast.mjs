@@ -17,7 +17,7 @@ const SENTENCE_END = /[.!?]["')\]]*$/;
 const WEAK_END = new Set(['a', 'an', 'the', 'of', 'to', 'for', 'and', 'or', 'but', 'in', 'on', 'at', 'with', 'from', 'by', 'as', 'is', 'are', 'was', 'be', 'into', 'than']);
 const BACKCHANNEL = /^(yeah|yes|yep|yup|right|ok|okay|mm+|hmm+|mhm+|uh-?huh|mm-?hmm|ah|oh|oof|wow|exactly|sure|true)$/i;
 const FILLER = /^(u+m+|u+h+|e+r+|a+h+|h+m+|m+h+m+|erm|huh)$/i;
-const STUTTER_REPEAT = new Set(['a', 'an', 'the', 'and', 'to', 'i', 'of', 'or', 'but', 'so']);
+const STUTTER_REPEAT = new Set(['a', 'an', 'the', 'and', 'to', 'i', 'of', 'or', 'but', 'so', 'it', 'you', 'we', 'they', 'that']);
 
 export function pythonBin() {
   for (const cmd of ['python', 'python3']) {
@@ -69,8 +69,20 @@ export function isBackchannel(text) {
 export function isFiller(text) {
   const raw = String(text || '').trim();
   if (/^\.\.\.?$/.test(raw)) return true;
-  if (/^[A-Za-z]+-$/.test(raw)) return true;
   return FILLER.test(raw.toLowerCase().replace(/[^a-z]/g, ''));
+}
+
+function stutterFragment(text, next) {
+  const m = String(text || '').trim().match(/^([A-Za-z]+)-/);
+  if (!m || String(text).includes('-', m[1].length + 1)) return false;
+  const stem = m[1].toLowerCase();
+  if (stem.length <= 2) return true;
+  const nxt = bare(next?.text || '');
+  return Boolean(nxt && nxt.startsWith(stem) && nxt.length > stem.length);
+}
+
+function captionSpelling(text) {
+  return String(text || '').replace(/-+(?=["']*$)/, '').replace(/"+$/g, '');
 }
 
 export function cleanCaptionWords(words) {
@@ -79,15 +91,25 @@ export function cleanCaptionWords(words) {
   for (let i = 0; i < src.length; i++) {
     const w = src[i];
     const next = src[i + 1];
-    if (bare(w.text) === 'you' && next && bare(next.text) === 'know') { i += 1; continue; }
-    if (isFiller(w.text)) continue;
+    // "you know," is a filler. "you know the answer" is not.
+    if (bare(w.text) === 'you' && next && bare(next.text) === 'know' && /,$/.test(String(next.text).trim())) { i += 1; continue; }
+    if (isFiller(w.text) || stutterFragment(w.text, next)) continue;
     const prev = kept.at(-1);
-    // A doubled function word is a stutter. A repeated content word, "building, building", stays.
-    if (prev && STUTTER_REPEAT.has(bare(prev.text)) && bare(prev.text) === bare(w.text) && w.start - prev.end < 0.45) {
-      prev.end = w.end;
+    const before = kept.at(-2);
+    // "and the and the" is one stuttered restart.
+    if (before && prev && next && bare(before.text) === bare(w.text) && bare(prev.text) === bare(next.text)
+      && w.start - prev.end < 0.55) {
+      i += 1;
       continue;
     }
-    kept.push({ ...w });
+    const third = next && bare(next.text) === bare(w.text);
+    // A doubled short word is a stutter. A content word said three times stays.
+    if (prev && STUTTER_REPEAT.has(bare(prev.text)) && bare(prev.text) === bare(w.text) && w.start - prev.end < 0.45 && !third && !prev.keptRepeat) {
+      prev.end = w.end;
+      prev.keptRepeat = true;
+      continue;
+    }
+    kept.push({ ...w, text: captionSpelling(w.text) });
   }
   return kept;
 }
@@ -485,7 +507,10 @@ function probe(src) {
   const v = (j.streams || []).find((s) => s.width);
   const a = (j.streams || []).find((s) => s.codec_type === 'audio');
   const starts = [j.format?.start_time, v?.start_time, a?.start_time].map(Number).filter((n) => Number.isFinite(n));
-  return { duration: Number(j.format.duration), width: v.width, height: v.height, hasAudio: Boolean(a), origin: starts.length ? Math.min(...starts) : 0 };
+  const rate = String(v.r_frame_rate || '24/1');
+  const [num, den] = rate.split('/').map(Number);
+  const fps = den ? num / den : 24;
+  return { duration: Number(j.format.duration), width: v.width, height: v.height, hasAudio: Boolean(a), origin: starts.length ? Math.min(...starts) : 0, fps: fps > 1 ? fps : 24 };
 }
 
 function parseLoudnorm(stderr) {
@@ -535,54 +560,52 @@ function toOutputTime(t, ranges) {
   return acc;
 }
 
-function extractRange(src, start, end, origin, videoOut, audioOut) {
-  // Input -ss seeks to the nearby keyframe and then decodes forward, so cost follows
-  // clip length rather than position in the episode. accurate_seek is the ffmpeg default.
-  const a = start.toFixed(3), dur = (end - start).toFixed(3);
-  run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-ss', a, '-i', src, '-t', dur,
-    '-vf', 'fps=30,setpts=PTS-STARTPTS,format=yuv420p', '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', videoOut]);
-  run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-ss', a, '-i', src, '-t', dur,
-    '-vn', '-af', 'aresample=48000,asetpts=PTS-STARTPTS', '-c:a', 'pcm_s16le', audioOut]);
+function extractRange(src, start, end, fps, out) {
+  // One decode of this span, at the source frame rate, with picture and sound on the same clock.
+  // Input -ss seeks to the nearby keyframe and then decodes forward.
+  const frames = Math.max(1, Math.round((end - start) * fps));
+  const dur = (frames / fps).toFixed(4);
+  run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-ss', start.toFixed(3), '-i', src, '-t', dur,
+    '-vf', `fps=${fps},setpts=N/${fps}/TB,format=yuv420p`,
+    '-af', 'aresample=48000,asetpts=PTS-STARTPTS',
+    '-frames:v', String(frames), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-c:a', 'pcm_s16le', out]);
 }
 
-function snapFrame(t) {
-  return Math.round(t * 30) / 30;
+function cropXExpr(decisions, rangeStart, fps) {
+  const changes = [];
+  for (const d of decisions) {
+    const keys = d.keys?.length ? d.keys : [{ t: 0, x: d.x }];
+    for (const k of keys) {
+      const frame = Math.max(0, Math.round(((d.start - rangeStart) + k.t) * fps));
+      if (!changes.length || changes.at(-1).x !== k.x) changes.push({ frame, x: k.x });
+    }
+  }
+  if (!changes.length) return '0';
+  let expr = String(changes.at(-1).x);
+  for (let i = changes.length - 2; i >= 0; i--) {
+    expr = `if(lt(n\\,${changes[i + 1].frame})\\,${changes[i].x}\\,${expr})`;
+  }
+  return expr;
 }
 
-function renderCropped(video, decisions, cropW, cropH, rangeStart, out, tmp, tag) {
-  // Cut each shot out of the proxy on frame boundaries, then crop that shot.
-  // A timed crop command can land one frame off on VFR source; a trim cannot.
-  const shots = [];
-  const bounds = decisions.map((d) => snapFrame(Math.max(0, d.start - rangeStart)));
-  bounds[0] = 0;
-  bounds.push(snapFrame(Math.max(bounds.at(-1) + 1 / 30, decisions.at(-1).end - rangeStart)));
-  decisions.forEach((d, i) => {
-    const a = bounds[i];
-    const b = Math.max(a + 1 / 30, bounds[i + 1]);
-    const piece = join(tmp, `${tag}-s${i}.mp4`);
-    const cmdFile = join(tmp, `${tag}-s${i}.cmd`);
-    const lines = (d.keys || [{ t: 0, x: d.x }]).map((k) => `${Math.max(0, k.t).toFixed(3)} crop x ${k.x};`);
-    writeFileSync(cmdFile, lines.join('\n') + '\n');
-    const vf = `trim=start=${a.toFixed(3)}:end=${b.toFixed(3)},setpts=PTS-STARTPTS,sendcmd=f=${cmdFile.replace(/\\/g, '/')},crop=${cropW}:${cropH}:${d.x}:0,scale=1080:1920:flags=lanczos,setsar=1,format=yuv420p`;
-    run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', video, '-vf', vf, '-an',
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', piece]);
-    shots.push(piece);
-  });
-  if (shots.length === 1) {
-    run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', shots[0], '-c', 'copy', out]);
+function renderCropped(video, decisions, cropW, cropH, rangeStart, fps, out) {
+  // Crop the continuous range. Shot changes are frame numbers on this same file,
+  // so a cut cannot land one frame early and the audio stays beside its picture.
+  const x = cropXExpr(decisions, rangeStart, fps);
+  const vf = `crop=${cropW}:${cropH}:${x}:0,scale=1080:1920:flags=lanczos,setsar=1,format=yuv420p`;
+  run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', video, '-vf', vf,
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-c:a', 'copy', out]);
+}
+
+function concatAv(parts, out) {
+  // Each part already carries its own picture and sound. Join those pairs, not separate streams.
+  if (parts.length === 1) {
+    run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', parts[0], '-c', 'copy', out]);
     return;
   }
-  const list = join(tmp, `${tag}-shots.txt`);
-  writeFileSync(list, shots.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'));
-  run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', out]);
-}
-
-function concatAv(parts, out, tmp) {
-  // parts: [{v, a}] already on a zero clock. Re-encode once so range joins stay in sync.
   const args = ['-hide_banner', '-loglevel', 'error', '-y'];
-  for (const p of parts) args.push('-i', p.v, '-i', p.a);
-  const n = parts.length;
-  const fc = parts.map((_, i) => `[${i * 2}:v][${i * 2 + 1}:a]`).join('') + `concat=n=${n}:v=1:a=1[v][a]`;
+  for (const p of parts) args.push('-i', p);
+  const fc = parts.map((_, i) => `[${i}:v][${i}:a]`).join('') + `concat=n=${parts.length}:v=1:a=1[v][a]`;
   args.push('-filter_complex', fc, '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-c:a', 'pcm_s16le', out);
   run('ffmpeg', args);
 }
@@ -623,10 +646,9 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
       const extracted = [];
       for (let r = 0; r < window.ranges.length; r++) {
         const [ra, rb] = window.ranges[r];
-        const proxy = join(tmp, `${clip.id}-r${r}.mp4`);
-        const wav = join(tmp, `${clip.id}-r${r}.wav`);
-        extractRange(source, ra, rb, 0, proxy, wav);
-        extracted.push({ proxy, wav, ra, rb });
+        const proxy = join(tmp, `${clip.id}-r${r}.mov`);
+        extractRange(source, ra, rb, info.fps, proxy);
+        extracted.push({ proxy, ra, rb });
         const rangesPath = join(tmp, `${clip.id}-r${r}-ranges.json`);
         const visionPath = join(tmp, `${clip.id}-r${r}-vision.json`);
         writeFileSync(rangesPath, JSON.stringify([{ start: 0, end: rb - ra }]));
@@ -644,16 +666,16 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
       const cropPlan = planCrops({ shots: classifiedShots, samples, words, frameW: info.width, frameH: info.height, speakerSides: sides });
       const parts = [];
       for (let r = 0; r < extracted.length; r++) {
-        const { proxy, wav, ra, rb } = extracted[r];
+        const { proxy, ra, rb } = extracted[r];
         const rangeShots = cropPlan.decisions.filter((d) => d.end > ra + 0.02 && d.start < rb - 0.02);
         if (!rangeShots.length) continue;
-        const cropped = join(tmp, `${clip.id}-r${r}-crop.mp4`);
-        renderCropped(proxy, rangeShots, cropPlan.cropW, cropPlan.cropH, ra, cropped, tmp, `${clip.id}-r${r}`);
-        parts.push({ v: cropped, a: wav });
+        const cropped = join(tmp, `${clip.id}-r${r}-crop.mov`);
+        renderCropped(proxy, rangeShots, cropPlan.cropW, cropPlan.cropH, ra, info.fps, cropped);
+        parts.push(cropped);
       }
       if (!parts.length) throw new Error(`${clip.id}: no crop segments`);
       const cut = join(tmp, `${clip.id}-cut.mov`);
-      concatAv(parts, cut, tmp);
+      concatAv(parts, cut);
       const duration = window.ranges.reduce((s, [a, b]) => s + (b - a), 0);
       const caps = phraseCaptions(clipWords.map((w) => ({ ...w, start: toOutputTime(w.start, window.ranges), end: toOutputTime(w.end, window.ranges) })), { captionsStyle })
         .filter((c) => (c.end - c.start) >= 0.3 || (c.start > 0.25 && c.end < duration - 0.25));
@@ -690,14 +712,17 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
       const srcWav = join(tmp, `${clip.id}-src.wav`);
       const outWav = join(tmp, `${clip.id}-out.wav`);
       // Offset is measured on the finished file against the source window, before the temp dir goes.
-      extractRange(source, window.ranges[0][0], window.ranges[0][0] + Math.min(3, window.ranges[0][1] - window.ranges[0][0]), 0, join(tmp, `${clip.id}-probe.mp4`), srcWav);
+      const probeAv = join(tmp, `${clip.id}-probe.mov`);
+      extractRange(source, window.ranges[0][0], window.ranges[0][0] + Math.min(3, window.ranges[0][1] - window.ranges[0][0]), info.fps, probeAv);
+      run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', probeAv, '-vn', '-ac', '1', '-ar', '16000', srcWav]);
       run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', outMp4, '-vn', '-ac', '1', '-ar', '16000', outWav]);
       run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', srcWav, '-ac', '1', '-ar', '16000', join(tmp, `${clip.id}-src16.wav`)]);
       const audioOffset = audioOffsetSeconds(join(tmp, `${clip.id}-src16.wav`), outWav);
       const tail = Math.min(2.4, window.ranges.at(-1)[1] - window.ranges.at(-1)[0]);
       const tailStart = window.ranges.at(-1)[1] - tail;
-      extractRange(source, tailStart, window.ranges.at(-1)[1], 0, join(tmp, `${clip.id}-tail.mp4`), join(tmp, `${clip.id}-tailsrc.wav`));
-      run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', join(tmp, `${clip.id}-tailsrc.wav`), '-ac', '1', '-ar', '16000', join(tmp, `${clip.id}-tailsrc16.wav`)]);
+      const tailAv = join(tmp, `${clip.id}-tail.mov`);
+      extractRange(source, tailStart, window.ranges.at(-1)[1], info.fps, tailAv);
+      run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', tailAv, '-vn', '-ac', '1', '-ar', '16000', join(tmp, `${clip.id}-tailsrc16.wav`)]);
       run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-sseof', String(-tail), '-i', outMp4, '-vn', '-ac', '1', '-ar', '16000', join(tmp, `${clip.id}-tailout.wav`)]);
       const audioOffsetEnd = audioOffsetSeconds(join(tmp, `${clip.id}-tailsrc16.wav`), join(tmp, `${clip.id}-tailout.wav`));
       const report = {

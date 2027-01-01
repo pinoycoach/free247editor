@@ -109,6 +109,12 @@ test('fillers and stutters leave captions, deliberate repeats stay', () => {
   ];
   const cleaned = cleanCaptionWords(words).map((w) => w.text);
   assert.deepEqual(cleaned, ['ship', 'messy.', 'building,', 'building,', 'building.', 'enthusiasts,', 'And,', 'ship.']);
+  const repeated = cleanCaptionWords([
+    W('Ship', 0, 0.2, 'speaker_1'), W('messy.', 0.22, 0.5, 'speaker_1'),
+    W('ship', 0.7, 0.9, 'speaker_1'), W('messy.', 0.92, 1.2, 'speaker_1'),
+    W('Ship', 1.4, 1.6, 'speaker_1'), W('messy', 1.62, 1.9, 'speaker_1'),
+  ]).map((w) => w.text);
+  assert.deepEqual(repeated, ['Ship', 'messy.', 'ship', 'messy.', 'Ship', 'messy']);
   const caps = phraseCaptions(words, { captionsStyle: 'subtitles' });
   const text = caps.map((c) => c.text).join(' ');
   assert.equal(/\bUH\b/i.test(text), false);
@@ -193,7 +199,8 @@ test('end-cut does not keep a sliver of the next word', () => {
     W("that's", 1.64, 1.9, 'speaker_1'),
   ];
   const win = refineClipWindow(words, { id: '02', start: 1.0, end: 1.7 });
-  assert.ok(win.end >= 1.54, `end ${win.end} cut longer`);
+  assert.ok(win.end >= 1.5, `end ${win.end} cut longer`);
+  assert.ok(win.end < 1.52, `end ${win.end} picked up And`);
   assert.ok(win.fadeOut > 0, 'a next word that starts immediately should fade out');
   const spaced = [
     W('just', 1.0, 1.2, 'speaker_1'),

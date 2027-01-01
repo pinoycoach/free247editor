@@ -110,6 +110,10 @@ mastered to -14 LUFS integrated, true peak at most -1 dBTP. Needs OpenCV
 `node fable.mjs clips` still finds candidate moments in a long recording; `podcast` renders a
 plan you already have.
 
+`node fable.mjs podcast-qa <outdir> --transcript-dir <dir>` checks the finished clips against
+the source windows and the transcript: audio and picture sync, empty shots, speaker lag,
+lost caption words, and whether the next sentence leaked into the ending.
+
 ## What it does
 
 | | |

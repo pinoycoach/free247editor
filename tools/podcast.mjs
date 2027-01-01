@@ -99,8 +99,9 @@ export function cleanCaptionWords(words) {
     if (isFiller(w.text) || stutterFragment(w.text, next)) continue;
     const prev = kept.at(-1);
     const before = kept.at(-2);
-    // "and the and the" is one stuttered restart. Four copies of "building," are emphasis.
-    if (before && prev && next && bare(before.text) !== bare(prev.text)
+    // "and the and the" is one stuttered restart. A repeated content phrase, "ship messy", stays.
+    if (before && prev && next && STUTTER_REPEAT.has(bare(before.text)) && STUTTER_REPEAT.has(bare(prev.text))
+      && bare(before.text) !== bare(prev.text)
       && bare(before.text) === bare(w.text) && bare(prev.text) === bare(next.text)
       && w.start - prev.end < 0.55) {
       i += 1;
@@ -183,18 +184,18 @@ export function refineClipWindow(words, clip) {
   let end = last ? last.end + 0.12 : planEnd;
   const nextWord = last ? words.find((w) => w.start >= last.end - 0.005 && w !== last) : null;
   const nextSpeaker = last ? words.find((w) => w.speaker !== last.speaker && w.start >= last.end - 0.005) : null;
-  // Keep the last word complete. If the next word starts immediately, extend through it
-  // and fade that overlap out rather than cutting the last word short.
+  // Keep the last word complete, then stop before the next word. A short fade covers a tight gap.
   let fadeOut = 0;
   if (last) end = Math.max(end, last.end + 0.04);
-  if (nextSpeaker && nextSpeaker.start < end) end = Math.max(last.end + 0.04, Math.min(end, nextSpeaker.start - 0.01));
-  if (nextWord && nextWord.start < (last?.end ?? 0) + 0.04) {
-    end = Math.max(end, last.end + 0.08);
-    fadeOut = 0.06;
-  } else if (nextWord && nextWord.start < end) {
-    end = Math.max(last.end + 0.02, nextWord.start - 0.008);
+  if (nextWord && nextWord.start < end + 0.01) {
+    end = Math.min(end, Math.max(last.end + 0.02, nextWord.start - 0.008));
+    if (nextWord.start - last.end < 0.16) fadeOut = 0.06;
+  }
+  if (nextSpeaker && nextSpeaker.start < end) {
+    end = Math.min(end, Math.max(last.end + 0.02, nextSpeaker.start - 0.01));
   }
   if (last) end = Math.max(end, last.end + 0.02);
+  if (nextWord && end > nextWord.start - 0.004) end = Math.max(last.end, nextWord.start - 0.004);
   end = r3(end);
   ranges[ranges.length - 1][1] = end;
   const cleaned = ranges
@@ -310,11 +311,39 @@ export function classifyShot(faces) {
   }
   if (sorted.length >= 1) {
     const f = sorted.reduce((a, b) => ((a.w * a.h) >= (b.w * b.h) ? a : b));
+    // One face near the middle is a close-up. Crop to that face, not to an empty center.
+    if (sorted.length === 1) return { kind: f.cx < 0.5 ? 'single-left' : 'single-right', faces: [f], cx: f.cx, top: f.top, chin: f.chin };
     // A box in the middle of a two-shot is the gap between the chairs, not a close-up.
     if (Math.abs(f.cx - 0.5) < 0.08) return { kind: 'unknown', faces: [], cx: 0.5 };
     return { kind: f.cx < 0.5 ? 'single-left' : 'single-right', faces: [f], cx: f.cx, top: f.top, chin: f.chin };
   }
   return { kind: 'unknown', faces: [], cx: 0.5 };
+}
+
+export function splitShotsOnFaces(shots, samples) {
+  const out = [];
+  for (const shot of shots || []) {
+    const inside = (samples || []).filter((s) => s.t >= shot.start - 0.01 && s.t < shot.end - 0.01);
+    let start = shot.start;
+    let prev = null;
+    let pending = null;
+    let pendingAt = 0;
+    for (const s of inside) {
+      const kind = classifyShot(s.faces).kind;
+      if (kind === 'unknown') continue;
+      if (!prev) { prev = kind; continue; }
+      if (kind === prev) { pending = null; continue; }
+      if (pending !== kind) { pending = kind; pendingAt = s.t; continue; }
+      if (s.t - pendingAt >= 0.15 && pendingAt - start >= 0.12) {
+        out.push({ start, end: pendingAt });
+        start = pendingAt;
+        prev = kind;
+        pending = null;
+      }
+    }
+    if (shot.end - start >= 0.04) out.push({ start, end: shot.end });
+  }
+  return out.length ? out : shots;
 }
 
 export function classifyShotTrack(samples) {
@@ -363,15 +392,37 @@ export function mapSpeakerSides(shots, words, samples = []) {
   // so a close-up that is even slightly off center counts, and it outweighs the wide vote.
   for (const shot of shots) {
     if (shot.kind === 'wide' || !Number.isFinite(shot.cx)) continue;
-    if (Math.abs(shot.cx - 0.5) < 0.04) continue;
+    // A close-up framed near the middle does not say which seat the speaker uses.
+    if (Math.abs(shot.cx - 0.5) < 0.07) continue;
     const side = shot.cx < 0.5 ? 'left' : 'right';
     add(speakerAt(words, (shot.start + shot.end) / 2), side, 6);
   }
   const speakers = [...new Set(words.map((w) => w.speaker))];
   const sides = {};
+  // Wide-shot mouth motion is the seat map. A close-up can be a reaction shot,
+  // so it only decides a side when the wide shots did not.
+  const wideVotes = {};
+  for (const shot of shots) {
+    if (shot.kind !== 'wide') continue;
+    const inside = (samples || []).filter((s) => s.t >= shot.start && s.t < shot.end && (s.faces || []).length >= 2);
+    for (let i = 1; i < inside.length; i++) {
+      const prev = [...inside[i - 1].faces].sort((a, b) => a.cx - b.cx);
+      const cur = [...inside[i].faces].sort((a, b) => a.cx - b.cx);
+      const dL = Math.abs((cur[0].mouth || 0) - (prev[0].mouth || 0));
+      const dR = Math.abs((cur.at(-1).mouth || 0) - (prev.at(-1).mouth || 0));
+      if (Math.abs(dL - dR) < 0.004) continue;
+      const sp = speakerAt(words, inside[i].t);
+      wideVotes[sp] ||= { left: 0, right: 0 };
+      wideVotes[sp][dL > dR ? 'left' : 'right'] += 1;
+    }
+  }
   for (const sp of speakers) {
-    const v = votes[sp] || { left: 0, right: 0 };
-    sides[sp] = v.left === v.right ? null : (v.left > v.right ? 'left' : 'right');
+    const wide = wideVotes[sp];
+    if (wide && wide.left !== wide.right) sides[sp] = wide.left > wide.right ? 'left' : 'right';
+    else {
+      const v = votes[sp] || { left: 0, right: 0 };
+      sides[sp] = v.left === v.right ? null : (v.left > v.right ? 'left' : 'right');
+    }
   }
   if (speakers.length >= 2) {
     const [a, b] = speakers.slice().sort();
@@ -380,21 +431,7 @@ export function mapSpeakerSides(shots, words, samples = []) {
       const weaker = score(a) <= score(b) ? a : b;
       sides[weaker] = sides[weaker] === 'left' ? 'right' : 'left';
     }
-    // Wide-shot mouth votes can put both people on one side. Close-up position wins.
-    const close = {};
-    for (const shot of shots) {
-      if (shot.kind === 'wide' || !Number.isFinite(shot.cx) || Math.abs(shot.cx - 0.5) < 0.04) continue;
-      const sp = speakerAt(words, (shot.start + shot.end) / 2);
-      close[sp] ||= [];
-      close[sp].push(shot.cx);
-    }
-    for (const sp of speakers) {
-      const xs = (close[sp] || []).sort((a, b) => a - b);
-      if (!xs.length) continue;
-      const mid = xs[Math.floor(xs.length / 2)];
-      sides[sp] = mid < 0.5 ? 'left' : 'right';
-    }
-    if (speakers.length >= 2 && sides[speakers[0]] === sides[speakers[1]]) {
+    if (speakers.length >= 2 && sides[speakers[0]] && sides[speakers[1]] && sides[speakers[0]] === sides[speakers[1]]) {
       sides[speakers[1]] = sides[speakers[0]] === 'left' ? 'right' : 'left';
     }
     if (!sides[a] && !sides[b]) { sides[a] = 'left'; sides[b] = 'right'; }
@@ -794,7 +831,8 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
         for (const s of vr.samples) samples.push({ ...s, t: s.t + ra });
         if (!vr.shots.length) shots.push({ start: ra, end: rb });
       }
-      const classifiedShots = shots.map((sh) => {
+      const splitShots = splitShotsOnFaces(shots, samples);
+      const classifiedShots = splitShots.map((sh) => {
         const inside = samples.filter((s) => s.t >= sh.start && s.t < sh.end);
         return { ...sh, ...classifyShotTrack(inside) };
       });
@@ -833,9 +871,10 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-c:a', 'pcm_s16le', txt]);
       const measured = parseLoudnorm(spawnSync('ffmpeg', ['-hide_banner', '-i', txt, '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json', '-f', 'null', '-'], { encoding: 'utf8' }).stderr);
       const fade = window.fadeOut > 0 ? `,afade=t=out:st=${Math.max(0, duration - window.fadeOut).toFixed(3)}:d=${window.fadeOut.toFixed(3)}` : '';
-      const af = `loudnorm=I=-14:TP=-1.5:LRA=11:measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:measured_LRA=${measured.input_lra}:measured_thresh=${measured.input_thresh}:offset=${measured.target_offset}:linear=true,alimiter=limit=0.89:level=false,aresample=48000${fade}`;
+      const af = `loudnorm=I=-14:TP=-1.5:LRA=11:measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:measured_LRA=${measured.input_lra}:measured_thresh=${measured.input_thresh}:offset=${measured.target_offset}:linear=true,alimiter=limit=0.89:level=false,aresample=48000,asetpts=N/SR/TB${fade}`;
       const outMp4 = join(outDir, `${clip.id}.mp4`);
-      run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', txt, '-af', af, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', outMp4]);
+      // Rebuild audio timestamps and stop the sound on the last picture frame.
+      run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', txt, '-af', af, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-t', duration.toFixed(3), '-movflags', '+faststart', outMp4]);
       let loudness = measureLoudness(outMp4);
       if (loudness.I != null && Math.abs(loudness.I + 14) > 0.4) {
         const bumped = join(tmp, `${clip.id}-gain.mp4`);

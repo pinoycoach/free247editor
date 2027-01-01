@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  classifyShot, classifyShotTrack, dropBackchannels, loadWords, phraseCaptions,
-  refineClipWindow, sentenceStartTime,
+  audioOffsetSeconds, classifyShot, classifyShotTrack, cleanCaptionWords, dropBackchannels,
+  loadWords, mapSpeakerSides, phraseCaptions, refineClipWindow, runPodcast, sentenceStartTime,
 } from '../tools/podcast.mjs';
 
 const W = (text, start, end, speaker = 'speaker_0') => ({ text, start, end, speaker, type: 'word' });
@@ -76,6 +76,59 @@ test('end-cut finishes within 0.2s of the chosen speaker and before the next spe
   assert.ok(win.end >= 12.1 - 1e-9, `end ${win.end} before last word`);
   assert.ok(win.end < 12.5, `end ${win.end} ran into the next speaker`);
   assert.equal(win.speaker, 'speaker_1');
+  const continued = [
+    W('Allow', 1.0, 1.3, 'speaker_1'),
+    W('the', 1.32, 1.45, 'speaker_1'),
+    W('human', 1.47, 1.8, 'speaker_1'),
+    W('longer.', 1.82, 2.2, 'speaker_1'),
+    W('And', 2.28, 2.42, 'speaker_1'),
+    W("that's", 2.44, 2.7, 'speaker_1'),
+    W('why.', 2.72, 3.1, 'speaker_1'),
+  ];
+  const stop = refineClipWindow(continued, { id: '02', start: 1.0, end: 2.5 });
+  assert.ok(stop.end < 2.28, `end ${stop.end} picked up the next sentence`);
+  assert.ok(stop.end >= 2.2, `end ${stop.end} cut the last word`);
+});
+
+test('fillers and immediate repeated words are dropped from captions', () => {
+  const words = [
+    W('Um,', 0, 0.2, 'speaker_1'),
+    W('ship', 0.22, 0.5, 'speaker_1'),
+    W('messy.', 0.52, 0.9, 'speaker_1'),
+    W('And,', 1.1, 1.25, 'speaker_1'),
+    W('and', 1.27, 1.4, 'speaker_1'),
+    W('to', 1.42, 1.55, 'speaker_1'),
+    W('ship.', 1.57, 1.9, 'speaker_1'),
+  ];
+  const cleaned = cleanCaptionWords(words).map((w) => w.text);
+  assert.deepEqual(cleaned, ['ship', 'messy.', 'And,', 'to', 'ship.']);
+  const caps = phraseCaptions(words, { captionsStyle: 'subtitles' });
+  assert.equal(caps.some((c) => /\bUm\b/i.test(c.text)), false);
+  assert.equal(caps.some((c) => /\bAnd, and\b/i.test(c.text)), false);
+});
+
+test('speaker sides stay opposite when close-up faces sit near the middle', () => {
+  const shots = [
+    { start: 0, end: 2, kind: 'wide', cx: 0.5 },
+    { start: 2, end: 4, kind: 'single-left', cx: 0.46 },
+    { start: 4, end: 6, kind: 'single-left', cx: 0.48 },
+  ];
+  const samples = [
+    { t: 0.2, faces: [{ cx: 0.28, mouth: 0.20 }, { cx: 0.74, mouth: 0.18 }] },
+    { t: 0.6, faces: [{ cx: 0.28, mouth: 0.34 }, { cx: 0.74, mouth: 0.18 }] },
+    { t: 1.0, faces: [{ cx: 0.28, mouth: 0.21 }, { cx: 0.74, mouth: 0.19 }] },
+    { t: 1.4, faces: [{ cx: 0.28, mouth: 0.22 }, { cx: 0.74, mouth: 0.36 }] },
+    { t: 1.8, faces: [{ cx: 0.28, mouth: 0.20 }, { cx: 0.74, mouth: 0.22 }] },
+  ];
+  const words = [
+    W('Host', 0.3, 0.9, 'speaker_0'),
+    W('talks.', 0.9, 1.2, 'speaker_0'),
+    W('Guest', 1.3, 1.8, 'speaker_1'),
+    W('answers.', 1.8, 2.2, 'speaker_1'),
+  ];
+  const sides = mapSpeakerSides(shots, words, samples);
+  assert.equal(sides.speaker_0, 'left');
+  assert.equal(sides.speaker_1, 'right');
 });
 
 test('shot classification: single left, single right, wide two-shot, and a false two-face sample does not win the shot', () => {
@@ -130,6 +183,45 @@ test('vision finds a hard cut between two solid shots', () => {
     const vision = JSON.parse(spawnSync('python', ['-c', `import json; print(open(${JSON.stringify(out)}).read())`], { encoding: 'utf8' }).stdout);
     assert.ok(vision.ranges[0].cuts.length >= 1, JSON.stringify(vision.ranges[0].cuts));
     assert.ok(vision.ranges[0].shots.length >= 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('audio stays aligned on a source with offset timestamps', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fable-sync-'));
+  const src = join(dir, 'offset.mp4');
+  const made = spawnSync('ffmpeg', ['-v', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc=s=640x360:r=24:d=5',
+    '-f', 'lavfi', '-i', 'aevalsrc=0.6*sin(2*PI*(400+180*t)*t):s=48000:d=5',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', join(dir, 'base.mp4')], { encoding: 'utf8' });
+  assert.equal(made.status, 0, made.stderr);
+  const shifted = spawnSync('ffmpeg', ['-v', 'error', '-y', '-i', join(dir, 'base.mp4'), '-c', 'copy', '-output_ts_offset', '1.7', src], { encoding: 'utf8' });
+  assert.equal(shifted.status, 0, shifted.stderr);
+  const probed = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=start_time', '-of', 'csv=p=0', src], { encoding: 'utf8' });
+  assert.ok(Number(probed.stdout) > 1, probed.stdout);
+  const transcript = join(dir, 'words.json');
+  const plan = join(dir, 'plan.json');
+  writeFileSync(transcript, JSON.stringify({ words: [
+    { text: 'Stay', start: 0.4, end: 0.8, type: 'word', speaker_id: 'speaker_0' },
+    { text: 'with', start: 0.85, end: 1.1, type: 'word', speaker_id: 'speaker_0' },
+    { text: 'the', start: 1.15, end: 1.3, type: 'word', speaker_id: 'speaker_0' },
+    { text: 'sound.', start: 1.35, end: 1.8, type: 'word', speaker_id: 'speaker_0' },
+    { text: 'Keep', start: 2.2, end: 2.5, type: 'word', speaker_id: 'speaker_0' },
+    { text: 'going.', start: 2.55, end: 3.1, type: 'word', speaker_id: 'speaker_0' },
+  ] }));
+  writeFileSync(plan, JSON.stringify([{ id: 'sync', start: 0.4, end: 3.15, hook: 'Stay with the sound' }]));
+  try {
+    const outDir = join(dir, 'out');
+    await runPodcast({ source: src, transcriptPath: transcript, planPath: plan, outDir, captionsStyle: 'subtitles', log: () => {} });
+    const report = JSON.parse(spawnSync('python', ['-c', `import json; print(open(${JSON.stringify(join(outDir, 'sync.json'))}).read())`], { encoding: 'utf8' }).stdout);
+    assert.ok(Math.abs(report.audioOffset) <= 0.05, `audio offset ${report.audioOffset}s`);
+    assert.ok(Math.abs(report.audioOffsetEnd) <= 0.06, `end audio offset ${report.audioOffsetEnd}s`);
+    const srcWav = join(dir, 'src.wav'), outWav = join(dir, 'out.wav');
+    spawnSync('ffmpeg', ['-v', 'error', '-y', '-i', join(dir, 'base.mp4'), '-ss', String(report.start), '-t', String(report.duration), '-ac', '1', '-ar', '16000', srcWav]);
+    spawnSync('ffmpeg', ['-v', 'error', '-y', '-i', join(outDir, 'sync.mp4'), '-t', String(report.duration), '-ac', '1', '-ar', '16000', outWav]);
+    const offset = audioOffsetSeconds(srcWav, outWav);
+    assert.ok(Math.abs(offset) <= 0.05, `measured offset ${offset}s`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

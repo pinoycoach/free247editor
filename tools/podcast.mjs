@@ -183,18 +183,25 @@ export function refineClipWindow(words, clip) {
   let end = last ? last.end + 0.12 : planEnd;
   const nextWord = last ? words.find((w) => w.start >= last.end - 0.005 && w !== last) : null;
   const nextSpeaker = last ? words.find((w) => w.speaker !== last.speaker && w.start >= last.end - 0.005) : null;
-  // Keep at least 120 ms after the last word, and never cut the word itself.
-  // Stop before the next speaker, and before the next sentence if it starts sooner.
-  if (nextSpeaker) end = Math.min(end, Math.max(last.end, nextSpeaker.start - 0.02));
-  if (nextWord && nextWord.start < end) end = Math.max(last.end, Math.min(end, nextWord.start - 0.008));
-  if (last) end = Math.max(end, last.end);
+  // Keep the last word complete. If the next word starts immediately, extend through it
+  // and fade that overlap out rather than cutting the last word short.
+  let fadeOut = 0;
+  if (last) end = Math.max(end, last.end + 0.04);
+  if (nextSpeaker && nextSpeaker.start < end) end = Math.max(last.end + 0.04, Math.min(end, nextSpeaker.start - 0.01));
+  if (nextWord && nextWord.start < (last?.end ?? 0) + 0.04) {
+    end = Math.max(end, last.end + 0.08);
+    fadeOut = 0.06;
+  } else if (nextWord && nextWord.start < end) {
+    end = Math.max(last.end + 0.02, nextWord.start - 0.008);
+  }
+  if (last) end = Math.max(end, last.end + 0.02);
   end = r3(end);
   ranges[ranges.length - 1][1] = end;
   const cleaned = ranges
     .map(([a, b], i) => [r3(i === 0 ? start : a), r3(i === ranges.length - 1 ? end : b)])
     .filter(([a, b]) => b - a >= 0.2);
   if (!cleaned.length) throw new Error(`clip ${clip.id}: refined window is empty`);
-  return { start: cleaned[0][0], end: cleaned[cleaned.length - 1][1], ranges: cleaned, speaker, lastWord: last };
+  return { start: cleaned[0][0], end: cleaned[cleaned.length - 1][1], ranges: cleaned, speaker, lastWord: last, fadeOut };
 }
 
 export function applyCaptionCase(text, captionsStyle) {
@@ -412,6 +419,61 @@ function clampCrop(cx, frameW, cropW) {
   return Math.max(0, Math.min(frameW - cropW, x));
 }
 
+function speakerHold(words, t) {
+  const spoken = speakerAt(words, t);
+  const word = words.find((w) => w.speaker === spoken && w.start - 0.04 <= t && t <= w.end + 0.2);
+  if (word && BACKCHANNEL.test(String(word.text || '').toLowerCase().replace(/[^a-z']/g, ''))) return null;
+  return spoken;
+}
+
+function wideKeys({ shot, samples, words, sides, frameW, cropW, track }) {
+  // Stay on a speaker until the other person has talked for about 1.5 s.
+  // Short answers and backchannels do not pull the crop across the two-shot.
+  const step = 1 / 24;
+  const samplesAt = [];
+  for (let t = shot.start; t < shot.end - 0.001; t = r3(t + step)) {
+    const spoken = speakerHold(words, t);
+    samplesAt.push({ t, spoken });
+  }
+  let held = samplesAt.find((s) => s.spoken)?.spoken || speakerAt(words, shot.start);
+  let pending = null;
+  let pendingSince = 0;
+  const sideAt = [];
+  for (const s of samplesAt) {
+    if (!s.spoken || s.spoken === held) {
+      pending = null;
+    } else if (pending !== s.spoken) {
+      pending = s.spoken;
+      pendingSince = s.t;
+    } else if (s.t - pendingSince >= 1.5) {
+      held = pending;
+      pending = null;
+    }
+    sideAt.push({ t: s.t, side: sides[held] || 'left', speaker: held });
+  }
+  const keys = [];
+  let prevX = null;
+  let targetX = null;
+  for (const s of sideAt) {
+    const sample = nearestSample(samples, s.t);
+    const usable = (sample?.faces || []).filter((f) => (f.w || 0) >= 0.03 && (f.w || 0) <= 0.42 && (f.cx < 0.42 || f.cx > 0.58));
+    const face = usable.length >= 2 ? faceForSide(usable, s.side) : null;
+    // One detected face in a two-shot is not enough to reframe. Hold the last good crop.
+    const cx = face ? face.cx : null;
+    const want = cx == null ? (prevX ?? targetX ?? clampCrop(s.side === 'right' ? 0.72 : 0.28, frameW, cropW)) : clampCrop(cx, frameW, cropW);
+    if (targetX == null) targetX = want;
+    // Ease toward the new side over about 10 frames instead of jumping.
+    if (Math.abs(want - targetX) > 40) targetX = want;
+    // A shot starts on its crop. The ease is only for a speaker change inside the shot.
+    let x = prevX == null ? targetX : Math.round(prevX + (targetX - prevX) * 0.28);
+    if (prevX != null && Math.abs(targetX - prevX) <= 6) x = targetX;
+    keys.push({ t: r3(s.t - shot.start), x, speaker: s.speaker, side: s.side });
+    prevX = x;
+  }
+  if (!keys.length) keys.push({ t: 0, x: clampCrop(track.cx, frameW, cropW), speaker: speakerAt(words, shot.start), side: 'left' });
+  return keys;
+}
+
 function faceForSide(faces, side) {
   if (!faces?.length) return null;
   const sorted = [...faces].sort((a, b) => a.cx - b.cx);
@@ -428,22 +490,7 @@ export function planCrops({ shots, samples, words, frameW, frameH, speakerSides 
     const track = classifyShotTrack(inside);
     const kind = track.kind === 'unknown' ? (shot.kind || 'unknown') : track.kind;
     if (kind === 'wide') {
-      const keys = [];
-      let prevX = null;
-      const step = 0.1;
-      for (let t = shot.start; t < shot.end - 0.001; t = r3(t + step)) {
-        const sample = nearestSample(inside, t) || nearestSample(samples, t);
-        const spoken = speakerAt(words, t);
-        const side = sides[spoken] || 'left';
-        const face = faceForSide(sample?.faces, side);
-        const cx = face ? face.cx : (side === 'right' ? 0.72 : 0.28);
-        let x = clampCrop(cx, frameW, cropW);
-        if (prevX != null) x = Math.round(prevX + 0.35 * (x - prevX));
-        if (prevX != null && Math.abs(x - prevX) < 6) x = prevX;
-        keys.push({ t: r3(t - shot.start), x, speaker: spoken, side });
-        prevX = x;
-      }
-      if (!keys.length) keys.push({ t: 0, x: clampCrop(track.cx, frameW, cropW), speaker: speakerAt(words, shot.start), side: 'left' });
+      const keys = wideKeys({ shot, samples: inside.length ? inside : samples, words, sides, frameW, cropW, track });
       decisions.push({
         start: shot.start, end: shot.end, kind: 'wide', cropW, cropH,
         x: keys[0].x, keys, top: track.top, chin: track.chin, hold: false,
@@ -785,7 +832,8 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
       run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', cut, '-vf', vf,
         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-c:a', 'pcm_s16le', txt]);
       const measured = parseLoudnorm(spawnSync('ffmpeg', ['-hide_banner', '-i', txt, '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json', '-f', 'null', '-'], { encoding: 'utf8' }).stderr);
-      const af = `loudnorm=I=-14:TP=-1.5:LRA=11:measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:measured_LRA=${measured.input_lra}:measured_thresh=${measured.input_thresh}:offset=${measured.target_offset}:linear=true,alimiter=limit=0.89:level=false,aresample=48000`;
+      const fade = window.fadeOut > 0 ? `,afade=t=out:st=${Math.max(0, duration - window.fadeOut).toFixed(3)}:d=${window.fadeOut.toFixed(3)}` : '';
+      const af = `loudnorm=I=-14:TP=-1.5:LRA=11:measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:measured_LRA=${measured.input_lra}:measured_thresh=${measured.input_thresh}:offset=${measured.target_offset}:linear=true,alimiter=limit=0.89:level=false,aresample=48000${fade}`;
       const outMp4 = join(outDir, `${clip.id}.mp4`);
       run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', txt, '-af', af, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', outMp4]);
       let loudness = measureLoudness(outMp4);

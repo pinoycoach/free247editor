@@ -17,6 +17,8 @@
 //   node fable.mjs clips <slug> --cut 1,3 [--edit]   cut those out into inbox/ (and edit each one)
 //   node fable.mjs podcast <video> --transcript scribe.json --plan clips_plan.json [--out outbox/podcast] [--captions word|subtitles]
 //       16:9 multi-camera podcast or webinar: shot-aware 9:16 crop, phrase captions, a hook for the whole clip, -14 LUFS
+//   node fable.mjs podcast-qa <outdir> [--source video] [--transcript scribe.json] [--transcript-dir dir]
+//       Measure a podcast render: A/V offset, crop flashes, mid-shot swings, last-word gap, lost caption words, hook overlap
 //   node fable.mjs beats <song or video>             the tempo and where the beats fall (for cutting and captioning to music)
 //   node fable.mjs post <slug|video.mp4> [--cover-at 12.5] [--title "Line one / line two"]   cover image and post sheet; made with every final
 //   node fable.mjs check <slug|video.mp4>            the draft check on its own: sound, black frames, text against the app buttons and the face
@@ -51,6 +53,7 @@ import { clipName, findClips } from './tools/long.mjs';
 import { findDraft } from './tools/review.mjs';
 import { measureVoice, voiceChain } from './tools/voice.mjs';
 import { runPodcast } from './tools/podcast.mjs';
+import { runPodcastQa } from './tools/podcast_qa.mjs';
 
 const FPS = 30;
 const root = dirname(fileURLToPath(import.meta.url));
@@ -77,6 +80,7 @@ const { values: opt, positionals } = parseArgs({
     apply: { type: 'boolean' }, count: { type: 'string' }, min: { type: 'string' }, max: { type: 'string' }, cut: { type: 'string' }, edit: { type: 'boolean' }, chunk: { type: 'string' }, 'no-check': { type: 'boolean' }, 'no-post': { type: 'boolean' }, 'cover-at': { type: 'string' }, title: { type: 'string' }, days: { type: 'string', default: '3' }, all: { type: 'boolean' },
     'dry-run': { type: 'boolean' }, model: { type: 'string' },
     transcript: { type: 'string' }, plan: { type: 'string' }, out: { type: 'string' }, captions: { type: 'string' },
+    source: { type: 'string' }, 'transcript-dir': { type: 'string' },
   },
 });
 const [command, target] = positionals;
@@ -1935,6 +1939,20 @@ if (isMain) {
     case 'status': status(); break;
     case 'rules': console.log(rulesReport(loadStyle()).join('\n')); break;
     case 'clips': if (!target) die('usage: node fable.mjs clips <long video|slug> [--cut 1,3]'); await clipsCommand(target); break;
+    case 'podcast-qa': {
+      if (!target) die('usage: node fable.mjs podcast-qa <outdir> [--source video] [--transcript scribe.json] [--transcript-dir dir]');
+      try {
+        const result = await runPodcastQa({
+          outDir: resolve(target),
+          source: opt.source ? resolve(opt.source) : null,
+          transcriptPath: opt.transcript ? resolve(opt.transcript) : null,
+          transcriptDir: opt['transcript-dir'] ? resolve(opt['transcript-dir']) : null,
+          log,
+        });
+        if (!result.pass) process.exitCode = 2;
+      } catch (e) { die(e.message); }
+      break;
+    }
     case 'podcast': {
       if (!target || !opt.transcript || !opt.plan) die('usage: node fable.mjs podcast <video> --transcript scribe.json --plan clips_plan.json [--out outbox/podcast] [--captions word|subtitles]');
       const style = existsSync(join(root, 'my-style.md')) ? readStyle() : { captions: 'word' };

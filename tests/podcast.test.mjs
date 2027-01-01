@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  audioOffsetSeconds, classifyShot, classifyShotTrack, cleanCaptionWords, dropBackchannels,
+  audioOffsetSeconds, chooseHookY, classifyShot, classifyShotTrack, cleanCaptionWords, dropBackchannels,
   loadWords, mapSpeakerSides, phraseCaptions, refineClipWindow, runPodcast, sentenceStartTime,
 } from '../tools/podcast.mjs';
 
@@ -90,21 +90,64 @@ test('end-cut finishes within 0.2s of the chosen speaker and before the next spe
   assert.ok(stop.end >= 2.2, `end ${stop.end} cut the last word`);
 });
 
-test('fillers and immediate repeated words are dropped from captions', () => {
+test('fillers and stutters leave captions, deliberate repeats stay', () => {
   const words = [
     W('Um,', 0, 0.2, 'speaker_1'),
-    W('ship', 0.22, 0.5, 'speaker_1'),
-    W('messy.', 0.52, 0.9, 'speaker_1'),
-    W('And,', 1.1, 1.25, 'speaker_1'),
-    W('and', 1.27, 1.4, 'speaker_1'),
-    W('to', 1.42, 1.55, 'speaker_1'),
-    W('ship.', 1.57, 1.9, 'speaker_1'),
+    W('UH-', 0.22, 0.4, 'speaker_1'),
+    W('ship', 0.42, 0.6, 'speaker_1'),
+    W('messy.', 0.62, 0.9, 'speaker_1'),
+    W('you', 1.0, 1.12, 'speaker_1'),
+    W('know', 1.14, 1.3, 'speaker_1'),
+    W('building,', 1.5, 1.7, 'speaker_1'),
+    W('building,', 1.72, 1.9, 'speaker_1'),
+    W('building.', 1.92, 2.2, 'speaker_1'),
+    W('enthus-', 2.4, 2.6, 'speaker_1'),
+    W('And,', 2.8, 2.95, 'speaker_1'),
+    W('and', 2.97, 3.1, 'speaker_1'),
+    W('ship.', 3.12, 3.4, 'speaker_1'),
   ];
   const cleaned = cleanCaptionWords(words).map((w) => w.text);
-  assert.deepEqual(cleaned, ['ship', 'messy.', 'And,', 'to', 'ship.']);
+  assert.deepEqual(cleaned, ['ship', 'messy.', 'building,', 'building,', 'building.', 'And,', 'ship.']);
   const caps = phraseCaptions(words, { captionsStyle: 'subtitles' });
-  assert.equal(caps.some((c) => /\bUm\b/i.test(c.text)), false);
-  assert.equal(caps.some((c) => /\bAnd, and\b/i.test(c.text)), false);
+  const text = caps.map((c) => c.text).join(' ');
+  assert.equal(/\bUH\b/i.test(text), false);
+  assert.equal(/you know/i.test(text), false);
+  assert.match(text, /building, building, building/i);
+  const split = phraseCaptions([
+    W('Any', 0, 0.2), W('last', 0.22, 0.4), W('words', 0.42, 0.6), W('for', 0.62, 0.75),
+    W('the', 0.77, 0.88), W('audience', 0.9, 1.3), W('of', 1.32, 1.45), W('folks.', 1.47, 1.8),
+  ], { captionsStyle: 'subtitles' });
+  for (const c of split) {
+    if (c.lines.length === 2) assert.equal(/^(a|an|the|of|to|for|and)$/i.test(c.lines[0].split(/\s+/).at(-1)), false, c.lines.join(' / '));
+  }
+  const lot = phraseCaptions([
+    W('And', 0, 0.15), W('so', 0.16, 0.28), W('a', 0.29, 0.36), W('lot', 0.37, 0.55),
+    W('of', 0.56, 0.68), W('the', 0.69, 0.8), W('work', 0.81, 1.05), W('that', 1.06, 1.2),
+    W('I', 1.21, 1.3), W('do', 1.31, 1.5),
+  ], { captionsStyle: 'word' });
+  for (const c of lot) {
+    if (c.lines.length === 2) assert.equal(/\b(A|AN|THE|OF|TO|FOR|AND)$/.test(c.lines[0]), false, c.lines.join(' / '));
+  }
+});
+
+test('hook stays at the top unless most faces would be covered', () => {
+  const open = Array.from({ length: 8 }, (_, i) => ({ t: i, faces: [{ top: 0.28, chin: 0.5 }] }));
+  const close = { t: 9, faces: [{ top: 0.08, chin: 0.42 }] };
+  assert.equal(chooseHookY([...open, close], ['Ship messy']), 280);
+  const tight = Array.from({ length: 8 }, (_, i) => ({ t: i, faces: [{ top: 0.08, chin: 0.36 }] }));
+  assert.ok(chooseHookY(tight, ['Ship messy']) > 400);
+});
+
+test('end-cut does not keep a sliver of the next word', () => {
+  const words = [
+    W('in', 1.0, 1.2, 'speaker_1'),
+    W('longer.', 1.22, 1.5, 'speaker_1'),
+    W('And', 1.52, 1.62, 'speaker_1'),
+    W("that's", 1.64, 1.9, 'speaker_1'),
+  ];
+  const win = refineClipWindow(words, { id: '02', start: 1.0, end: 1.7 });
+  assert.ok(win.end < 1.52, `end ${win.end} reached And`);
+  assert.ok(win.end >= 1.5, `end ${win.end} cut longer`);
 });
 
 test('speaker sides stay opposite when close-up faces sit near the middle', () => {
@@ -222,6 +265,39 @@ test('audio stays aligned on a source with offset timestamps', async () => {
     spawnSync('ffmpeg', ['-v', 'error', '-y', '-i', join(outDir, 'sync.mp4'), '-t', String(report.duration), '-ac', '1', '-ar', '16000', outWav]);
     const offset = audioOffsetSeconds(srcWav, outWav);
     assert.ok(Math.abs(offset) <= 0.05, `measured offset ${offset}s`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a VFR cut switches crop on the first frame of the new shot', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fable-vfr-'));
+  const src = join(dir, 'vfr.mp4');
+  const made = spawnSync('ffmpeg', ['-v', 'error', '-y',
+    '-f', 'lavfi', '-i', 'color=c=black:s=640x360:r=30:d=1.2',
+    '-f', 'lavfi', '-i', 'color=c=white:s=640x360:r=24:d=1.2',
+    '-f', 'lavfi', '-i', 'sine=f=500:r=48000:d=2.4',
+    '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0,setpts=PTS+0.4/TB[v]',
+    '-map', '[v]', '-map', '2:a', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', src], { encoding: 'utf8' });
+  assert.equal(made.status, 0, made.stderr);
+  writeFileSync(join(dir, 'words.json'), JSON.stringify({ words: [
+    { text: 'Hold', start: 0.2, end: 0.6, type: 'word', speaker_id: 'speaker_0' },
+    { text: 'still.', start: 0.65, end: 1.1, type: 'word', speaker_id: 'speaker_0' },
+    { text: 'Now', start: 1.4, end: 1.7, type: 'word', speaker_id: 'speaker_0' },
+    { text: 'cut.', start: 1.75, end: 2.1, type: 'word', speaker_id: 'speaker_0' },
+  ] }));
+  writeFileSync(join(dir, 'plan.json'), JSON.stringify([{ id: 'vfr', start: 0.15, end: 2.2 }]));
+  try {
+    const outDir = join(dir, 'out');
+    await runPodcast({ source: src, transcriptPath: join(dir, 'words.json'), planPath: join(dir, 'plan.json'), outDir, captionsStyle: 'subtitles', log: () => {} });
+    const report = JSON.parse(spawnSync('python', ['-c', `import json; print(open(${JSON.stringify(join(outDir, 'vfr.json'))}).read())`], { encoding: 'utf8' }).stdout);
+    assert.ok(report.crop.length >= 2, JSON.stringify(report.crop.map((c) => [c.start, c.end, c.kind])));
+    const cutAt = report.crop[1].start - report.start;
+    const frame = join(dir, 'cut.png');
+    spawnSync('ffmpeg', ['-v', 'error', '-y', '-ss', String(Math.max(0, cutAt + 0.01)), '-i', join(outDir, 'vfr.mp4'), '-frames:v', '1', frame]);
+    const pix = spawnSync('python', ['-c', 'from PIL import Image; im=Image.open(__import__("sys").argv[1]); print(im.getpixel((540,960)))', frame], { encoding: 'utf8' });
+    const parts = pix.stdout.trim().replace(/[()]/g, '').split(',').map(Number);
+    assert.ok(parts[0] > 180, `cut frame stayed on the previous shot: ${pix.stdout}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

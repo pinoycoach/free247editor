@@ -17,6 +17,7 @@ const SENTENCE_END = /[.!?]["')\]]*$/;
 const WEAK_END = new Set(['a', 'an', 'the', 'of', 'to', 'for', 'and', 'or', 'but', 'in', 'on', 'at', 'with', 'from', 'by', 'as', 'is', 'are', 'was', 'be', 'into', 'than']);
 const BACKCHANNEL = /^(yeah|yes|yep|yup|right|ok|okay|mm+|hmm+|mhm+|uh-?huh|mm-?hmm|ah|oh|oof|wow|exactly|sure|true)$/i;
 const FILLER = /^(u+m+|u+h+|e+r+|a+h+|h+m+|m+h+m+|erm|huh)$/i;
+const STUTTER_REPEAT = new Set(['a', 'an', 'the', 'and', 'to', 'i', 'of', 'or', 'but', 'so']);
 
 export function pythonBin() {
   for (const cmd of ['python', 'python3']) {
@@ -66,17 +67,24 @@ export function isBackchannel(text) {
 }
 
 export function isFiller(text) {
-  return FILLER.test(String(text || '').toLowerCase().replace(/[^a-z'-]/g, ''));
+  const raw = String(text || '').trim();
+  if (/^\.\.\.?$/.test(raw)) return true;
+  if (/^[A-Za-z]+-$/.test(raw)) return true;
+  return FILLER.test(raw.toLowerCase().replace(/[^a-z]/g, ''));
 }
 
 export function cleanCaptionWords(words) {
   const kept = [];
-  for (const w of dropBackchannels(words)) {
+  const src = dropBackchannels(words);
+  for (let i = 0; i < src.length; i++) {
+    const w = src[i];
+    const next = src[i + 1];
+    if (bare(w.text) === 'you' && next && bare(next.text) === 'know') { i += 1; continue; }
     if (isFiller(w.text)) continue;
     const prev = kept.at(-1);
-    if (prev && bare(prev.text) && bare(prev.text) === bare(w.text) && w.start - prev.end < 0.45) {
+    // A doubled function word is a stutter. A repeated content word, "building, building", stays.
+    if (prev && STUTTER_REPEAT.has(bare(prev.text)) && bare(prev.text) === bare(w.text) && w.start - prev.end < 0.45) {
       prev.end = w.end;
-      if (/[.!?]/.test(w.text)) prev.text = w.text;
       continue;
     }
     kept.push({ ...w });
@@ -146,10 +154,11 @@ export function refineClipWindow(words, clip) {
       last = nxt;
     }
   }
-  let end = last ? last.end + 0.16 : planEnd;
+  let end = last ? last.end + 0.12 : planEnd;
   const nextWord = last ? words.find((w) => w.start >= last.end - 0.005 && w !== last) : null;
-  if (nextWord) end = Math.min(end, Math.max(last.end + 0.04, nextWord.start - 0.02));
-  if (last) end = Math.max(end, last.end + 0.04);
+  // Never run into the next word, even when it starts a few dozen milliseconds later.
+  if (nextWord) end = Math.min(end, nextWord.start - 0.012);
+  if (last) end = Math.max(end, last.end);
   end = r3(Math.min(end, last ? last.end + 0.2 : end));
   ranges[ranges.length - 1][1] = end;
   const cleaned = ranges
@@ -172,12 +181,14 @@ function layoutLines(group) {
   if (words.length <= 5) return [words.join(' ')];
   const maxFirst = Math.min(5, words.length - 1);
   const minFirst = Math.max(1, words.length - 5);
-  let best = Math.min(5, Math.ceil(words.length / 2));
-  for (let i = Math.min(maxFirst, Math.max(best, minFirst)); i >= minFirst; i--) {
-    if (words.length - i <= 5 && !WEAK_END.has(bare(words[i - 1]))) { best = i; break; }
+  let best = -1, bestScore = Infinity;
+  for (let i = minFirst; i <= maxFirst; i++) {
+    if (words.length - i > 5) continue;
+    const weak = WEAK_END.has(bare(words[i - 1])) ? 20 : 0;
+    const score = weak + Math.abs(i - (words.length - i));
+    if (score < bestScore) { best = i; bestScore = score; }
   }
-  if (words.length - best > 5) best = words.length - 5;
-  if (best > 5) best = 5;
+  if (best < 1) best = Math.min(5, words.length - 1);
   return [words.slice(0, best).join(' '), words.slice(best).join(' ')];
 }
 
@@ -211,6 +222,20 @@ export function phraseCaptions(words, { captionsStyle = 'word', maxWords = 10 } 
         const moved = groups[i - 1].splice(-2);
         groups[i] = moved.concat(groups[i]);
       }
+    }
+  }
+  for (let i = 0; i < groups.length; i++) {
+    const group = groups[i];
+    if (group.length <= 5) continue;
+    const lines = layoutLines(group);
+    const first = lines[0].split(/\s+/);
+    if (lines.length < 2 || !WEAK_END.has(bare(first.at(-1)))) continue;
+    let cut = -1;
+    for (let n = Math.min(5, group.length - 2); n >= 2; n--) {
+      if (!WEAK_END.has(bare(group[n - 1].text))) { cut = n; break; }
+    }
+    if (cut > 0) {
+      groups.splice(i, 1, group.slice(0, cut), group.slice(cut));
     }
   }
   return groups.map((group, i) => {
@@ -416,6 +441,20 @@ export function hookY(lines, faceTopPx, chinPx = 0) {
   return top;
 }
 
+export function chooseHookY(samples, lines) {
+  const block = 36 + Math.max(1, lines.length) * 78;
+  const top = 280;
+  const faces = (samples || []).flatMap((s) => s.faces || []);
+  if (!faces.length) return top;
+  const clearsTop = faces.filter((f) => top + block + 16 <= (f.top ?? 0.2) * 1920).length;
+  // Prefer the top. One close-up is not enough to push the hook onto the torso.
+  if (clearsTop >= faces.length * 0.6) return top;
+  const chin = Math.max(...faces.map((f) => (f.chin ?? 0.55) * 1920));
+  const below = Math.round(chin + 28);
+  if (below + block < 1340) return below;
+  return top;
+}
+
 export function buildPodcastAss({ captions, hook, duration, hookYPos }) {
   const hookLines = wrapHook(hook);
   const styles = [
@@ -497,30 +536,45 @@ function toOutputTime(t, ranges) {
 }
 
 function extractRange(src, start, end, origin, videoOut, audioOut) {
-  // Accurate trim on the source timestamps. One CFR video and one PCM audio per range,
-  // so later crop segments never re-encode AAC and cannot accumulate encoder delay.
-  // ffmpeg -ss after -i is media time on these files, even when stream pts start above zero.
-  const a = start.toFixed(3), b = end.toFixed(3);
-  run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', src, '-ss', a, '-to', b,
+  // Input -ss seeks to the nearby keyframe and then decodes forward, so cost follows
+  // clip length rather than position in the episode. accurate_seek is the ffmpeg default.
+  const a = start.toFixed(3), dur = (end - start).toFixed(3);
+  run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-ss', a, '-i', src, '-t', dur,
     '-vf', 'fps=30,setpts=PTS-STARTPTS,format=yuv420p', '-an', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', videoOut]);
-  run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', src, '-ss', a, '-to', b,
+  run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-ss', a, '-i', src, '-t', dur,
     '-vn', '-af', 'aresample=48000,asetpts=PTS-STARTPTS', '-c:a', 'pcm_s16le', audioOut]);
 }
 
+function snapFrame(t) {
+  return Math.round(t * 30) / 30;
+}
+
 function renderCropped(video, decisions, cropW, cropH, rangeStart, out, tmp, tag) {
-  const cmdFile = join(tmp, `${tag}.cmd`);
-  const lines = [];
-  for (const d of decisions) {
-    for (const k of d.keys) {
-      const t = Math.max(0, (d.start - rangeStart) + k.t);
-      lines.push(`${t.toFixed(3)} crop x ${k.x};`);
-    }
+  // Cut each shot out of the proxy on frame boundaries, then crop that shot.
+  // A timed crop command can land one frame off on VFR source; a trim cannot.
+  const shots = [];
+  const bounds = decisions.map((d) => snapFrame(Math.max(0, d.start - rangeStart)));
+  bounds[0] = 0;
+  bounds.push(snapFrame(Math.max(bounds.at(-1) + 1 / 30, decisions.at(-1).end - rangeStart)));
+  decisions.forEach((d, i) => {
+    const a = bounds[i];
+    const b = Math.max(a + 1 / 30, bounds[i + 1]);
+    const piece = join(tmp, `${tag}-s${i}.mp4`);
+    const cmdFile = join(tmp, `${tag}-s${i}.cmd`);
+    const lines = (d.keys || [{ t: 0, x: d.x }]).map((k) => `${Math.max(0, k.t).toFixed(3)} crop x ${k.x};`);
+    writeFileSync(cmdFile, lines.join('\n') + '\n');
+    const vf = `trim=start=${a.toFixed(3)}:end=${b.toFixed(3)},setpts=PTS-STARTPTS,sendcmd=f=${cmdFile.replace(/\\/g, '/')},crop=${cropW}:${cropH}:${d.x}:0,scale=1080:1920:flags=lanczos,setsar=1,format=yuv420p`;
+    run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', video, '-vf', vf, '-an',
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', piece]);
+    shots.push(piece);
+  });
+  if (shots.length === 1) {
+    run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', shots[0], '-c', 'copy', out]);
+    return;
   }
-  writeFileSync(cmdFile, lines.join('\n') + '\n');
-  const x0 = decisions[0]?.x ?? 0;
-  const vf = `sendcmd=f=${cmdFile.replace(/\\/g, '/')},crop=${cropW}:${cropH}:${x0}:0,scale=1080:1920:flags=lanczos,setsar=1,format=yuv420p`;
-  run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', video, '-vf', vf, '-an',
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', out]);
+  const list = join(tmp, `${tag}-shots.txt`);
+  writeFileSync(list, shots.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'));
+  run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', list, '-c', 'copy', out]);
 }
 
 function concatAv(parts, out, tmp) {
@@ -560,25 +614,28 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
   const reports = [];
   try {
     const refined = plan.map((clip) => ({ clip, window: refineClipWindow(words, clip) }));
-    const rangesPath = join(tmp, 'ranges.json');
-    const visionPath = join(tmp, 'vision.json');
-    writeFileSync(rangesPath, JSON.stringify(refined.flatMap(({ window }) => window.ranges.map(([start, end]) => ({ start, end })))));
-    log(`podcast: reading shots and faces in ${refined.length} clip window(s)`);
-    run(pythonBin(), [join(ROOT, 'tools/podcast_vision.py'), source, visionPath, rangesPath]);
-    const vision = JSON.parse(readFileSync(visionPath, 'utf8'));
-    let rangeIndex = 0;
+    log(`podcast: extracting ${refined.length} clip window(s)`);
     for (const { clip, window } of refined) {
       log(`podcast: ${clip.id} ${window.start.toFixed(2)}-${window.end.toFixed(2)}s`);
-      const clipWords = cleanCaptionWords(wordsInRanges(words, window.ranges));
-      const visionRanges = window.ranges.map(() => vision.ranges[rangeIndex++]);
+      const clipWords = cleanCaptionWords(wordsInRanges(words, window.ranges)).filter((w) => w.start < window.end - 0.005);
       const shots = [];
       const samples = [];
-      visionRanges.forEach((vr, i) => {
-        const [a] = window.ranges[i];
-        for (const sh of vr.shots) shots.push({ start: sh.start, end: sh.end });
-        for (const s of vr.samples) samples.push(s);
-        if (!vr.shots.length) shots.push({ start: a, end: window.ranges[i][1] });
-      });
+      const extracted = [];
+      for (let r = 0; r < window.ranges.length; r++) {
+        const [ra, rb] = window.ranges[r];
+        const proxy = join(tmp, `${clip.id}-r${r}.mp4`);
+        const wav = join(tmp, `${clip.id}-r${r}.wav`);
+        extractRange(source, ra, rb, 0, proxy, wav);
+        extracted.push({ proxy, wav, ra, rb });
+        const rangesPath = join(tmp, `${clip.id}-r${r}-ranges.json`);
+        const visionPath = join(tmp, `${clip.id}-r${r}-vision.json`);
+        writeFileSync(rangesPath, JSON.stringify([{ start: 0, end: rb - ra }]));
+        run(pythonBin(), [join(ROOT, 'tools/podcast_vision.py'), proxy, visionPath, rangesPath]);
+        const vr = JSON.parse(readFileSync(visionPath, 'utf8')).ranges[0];
+        for (const sh of vr.shots) shots.push({ start: sh.start + ra, end: sh.end + ra });
+        for (const s of vr.samples) samples.push({ ...s, t: s.t + ra });
+        if (!vr.shots.length) shots.push({ start: ra, end: rb });
+      }
       const classifiedShots = shots.map((sh) => {
         const inside = samples.filter((s) => s.t >= sh.start && s.t < sh.end);
         return { ...sh, ...classifyShotTrack(inside) };
@@ -586,14 +643,11 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
       const sides = mapSpeakerSides(classifiedShots, words, samples);
       const cropPlan = planCrops({ shots: classifiedShots, samples, words, frameW: info.width, frameH: info.height, speakerSides: sides });
       const parts = [];
-      for (let r = 0; r < window.ranges.length; r++) {
-        const [ra, rb] = window.ranges[r];
+      for (let r = 0; r < extracted.length; r++) {
+        const { proxy, wav, ra, rb } = extracted[r];
         const rangeShots = cropPlan.decisions.filter((d) => d.end > ra + 0.02 && d.start < rb - 0.02);
         if (!rangeShots.length) continue;
-        const proxy = join(tmp, `${clip.id}-r${r}.mp4`);
-        const wav = join(tmp, `${clip.id}-r${r}.wav`);
         const cropped = join(tmp, `${clip.id}-r${r}-crop.mp4`);
-        extractRange(source, ra, rb, 0, proxy, wav);
         renderCropped(proxy, rangeShots, cropPlan.cropW, cropPlan.cropH, ra, cropped, tmp, `${clip.id}-r${r}`);
         parts.push({ v: cropped, a: wav });
       }
@@ -601,11 +655,10 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
       const cut = join(tmp, `${clip.id}-cut.mov`);
       concatAv(parts, cut, tmp);
       const duration = window.ranges.reduce((s, [a, b]) => s + (b - a), 0);
-      const caps = phraseCaptions(clipWords.map((w) => ({ ...w, start: toOutputTime(w.start, window.ranges), end: toOutputTime(w.end, window.ranges) })), { captionsStyle });
-      const faceTopPx = Math.round(Math.min(...cropPlan.decisions.map((d) => d.top ?? 0.18)) * 1920);
-      const chinPx = Math.round(Math.max(...cropPlan.decisions.map((d) => d.chin ?? 0.55)) * 1920);
+      const caps = phraseCaptions(clipWords.map((w) => ({ ...w, start: toOutputTime(w.start, window.ranges), end: toOutputTime(w.end, window.ranges) })), { captionsStyle })
+        .filter((c) => (c.end - c.start) >= 0.3 || (c.start > 0.25 && c.end < duration - 0.25));
       const hookLines = wrapHook(clip.hook);
-      const y = hookY(hookLines.length ? hookLines : [''], faceTopPx, chinPx);
+      const y = chooseHookY(samples, hookLines.length ? hookLines : ['']);
       const assPath = join(tmp, `${clip.id}.ass`);
       writeFileSync(assPath, buildPodcastAss({ captions: caps, hook: '', duration, hookYPos: y }));
       const txt = join(tmp, `${clip.id}-txt.mp4`);

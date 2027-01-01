@@ -97,8 +97,10 @@ Each clip is 1080x1920 H.264/AAC, with a contact sheet (`<id>-contact.jpg`) and 
 (`<id>.json`: refined times, crop decisions, captions, loudness). Camera cuts are detected
 first; each shot is classed as a single of the left speaker, a single of the right speaker, or
 a wide two-shot; singles keep one crop, wides follow the active speaker with smoothing. The
-picture is never frozen. Captions break on punctuation and pauses, at most two lines of about
-two to five words, and drop the other speaker's backchannels ("Yeah."). `--captions subtitles`
+picture is never frozen. Each clip window is seeked directly, so render time follows clip
+length. Captions break on punctuation and pauses, at most two lines of about
+two to five words, drop the other speaker's backchannels ("Yeah."), and leave fillers and
+stutters out of the text. `--captions subtitles`
 keeps sentence case; otherwise captions follow the style default and go uppercase. An optional
 hook stays on screen for the whole clip. Ends land at most 0.2 s after the chosen speaker's
 last word and before the next speaker starts; starts snap to a sentence start. Sound is

@@ -64,9 +64,9 @@ def frame_times(src, start, end, origin):
 
 def decode_frames(src, start, end, iw, ih, origin):
     # Accurate seek: -ss after -i, timestamps relative to the container origin.
+    # Input seek: keyframe jump, then decode only this span. accurate_seek is default.
     cmd = [
-        "ffmpeg", "-v", "error", "-i", src,
-        "-ss", f"{origin + start:.3f}", "-to", f"{origin + end:.3f}",
+        "ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-i", src, "-t", f"{max(0.04, end - start):.3f}",
         "-vf", f"scale={iw}:{ih}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

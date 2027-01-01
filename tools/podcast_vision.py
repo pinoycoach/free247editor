@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MODEL = str(ROOT / "fable" / "models" / "face_detection_yunet_2023mar.onnx")
 FACE_FPS = 5.0
 CUT_DIFF = 12.0
-MIN_SHOT = 0.45
+MIN_SHOT = 0.25
 
 
 def probe(src):

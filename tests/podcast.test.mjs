@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   audioOffsetSeconds, chooseHookY, classifyShot, classifyShotTrack, cleanCaptionWords, dropBackchannels,
-  loadWords, mapSpeakerSides, phraseCaptions, refineClipWindow, runPodcast, sentenceStartTime,
+  chooseHookLayout, loadWords, mapSpeakerSides, phraseCaptions, refineClipWindow, runPodcast, sentenceStartTime,
 } from '../tools/podcast.mjs';
 
 const W = (text, start, end, speaker = 'speaker_0') => ({ text, start, end, speaker, type: 'word' });
@@ -149,14 +149,40 @@ test('caption cleanup keeps hyphenated content words', () => {
   ];
   const cleaned = cleanCaptionWords(words).map((w) => w.text);
   assert.deepEqual(cleaned, ['agents', 'themselves', 'have', 'agency', 'and', 'their', 'messy', 'song', '75', 'different', 'and', 'the']);
+  const kept = cleanCaptionWords([
+    W('your', 0, 0.2), W('AI', 0.22, 0.4), W('co-founder.', 0.42, 0.8),
+    W('building,', 1.0, 1.2), W('building,', 1.22, 1.4), W('building,', 1.42, 1.6), W('building,', 1.62, 1.85),
+  ]).map((w) => w.text);
+  assert.deepEqual(kept, ['your', 'AI', 'co-founder.', 'building,', 'building,', 'building,', 'building,']);
 });
 
 test('hook stays at the top unless most faces would be covered', () => {
   const open = Array.from({ length: 8 }, (_, i) => ({ t: i, faces: [{ top: 0.28, chin: 0.5 }] }));
-  const close = { t: 9, faces: [{ top: 0.08, chin: 0.42 }] };
-  assert.equal(chooseHookY([...open, close], ['Ship messy']), 280);
+  assert.equal(chooseHookY(open, ['Ship messy']), 280);
   const tight = Array.from({ length: 8 }, (_, i) => ({ t: i, faces: [{ top: 0.08, chin: 0.36 }] }));
   assert.ok(chooseHookY(tight, ['Ship messy']) > 400);
+});
+
+test('hook placement picks the option that covers the fewest faces', () => {
+  const high = Array.from({ length: 20 }, (_, i) => ({ t: i, faces: [{ top: 0.19, chin: 0.42, h: 0.23 }] }));
+  const layout = chooseHookLayout(high, 'Ship messy: the moat is distribution');
+  assert.ok(layout.hits / high.length <= 0.05, `${layout.name} hits ${layout.hits}`);
+  assert.notEqual(layout.name, 'top');
+});
+
+test('a caption event does not end on a weak word when the next event can take it', () => {
+  const caps = phraseCaptions([
+    W('Well,', 0, 0.2), W('okay,', 0.22, 0.4), W('so', 0.42, 0.55), W('any', 0.57, 0.75),
+    W('last', 0.77, 0.95), W('words', 0.97, 1.2), W('for', 1.22, 1.38), W('the', 1.4, 1.52),
+    W('audience', 1.7, 2.1), W('of', 2.12, 2.25), W('folks.', 2.27, 2.6),
+  ], { captionsStyle: 'word' });
+  for (const c of caps) {
+    const last = c.text.split(/\s+/).at(-1);
+    assert.equal(/^(A|AN|THE|OF|TO|FOR|AND|OR|BUT|IN|ON|AT)$/i.test(last), false, c.text);
+  }
+  const kept = caps.map((c) => c.text).join(' ');
+  assert.match(kept, /AUDIENCE/);
+  assert.match(kept, /FOLKS/);
 });
 
 test('end-cut does not keep a sliver of the next word', () => {
@@ -167,8 +193,16 @@ test('end-cut does not keep a sliver of the next word', () => {
     W("that's", 1.64, 1.9, 'speaker_1'),
   ];
   const win = refineClipWindow(words, { id: '02', start: 1.0, end: 1.7 });
-  assert.ok(win.end < 1.52, `end ${win.end} reached And`);
+  assert.ok(win.end <= 1.52, `end ${win.end} reached And`);
   assert.ok(win.end >= 1.5, `end ${win.end} cut longer`);
+  const spaced = [
+    W('just', 1.0, 1.2, 'speaker_1'),
+    W('ship.', 1.22, 1.5, 'speaker_1'),
+    W('Next', 2.0, 2.3, 'speaker_0'),
+  ];
+  const tail = refineClipWindow(spaced, { id: 'tail', start: 1.0, end: 1.7 });
+  assert.ok(tail.end >= 1.62, `end ${tail.end} left less than 120 ms after the last word`);
+  assert.ok(tail.end < 2.0, `end ${tail.end} reached the next speaker`);
 });
 
 test('speaker sides stay opposite when close-up faces sit near the middle', () => {

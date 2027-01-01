@@ -14,7 +14,7 @@ const FONTS = join(ROOT, 'fable', 'fonts');
 const r3 = (n) => Math.round(n * 1000) / 1000;
 const even = (n) => Math.max(2, Math.round(n / 2) * 2);
 const SENTENCE_END = /[.!?]["')\]]*$/;
-const WEAK_END = new Set(['a', 'an', 'the', 'of', 'to', 'for', 'and', 'or', 'but', 'in', 'on', 'at', 'with', 'from', 'by', 'as', 'is', 'are', 'was', 'be', 'into', 'than']);
+const WEAK_END = new Set(['a', 'an', 'the', 'of', 'to', 'for', 'and', 'or', 'but', 'in', 'on', 'at', 'with', 'from', 'by', 'as', 'is', 'are', 'was', 'be', 'into', 'than', 'nor', 'so', 'yet']);
 const BACKCHANNEL = /^(yeah|yes|yep|yup|right|ok|okay|mm+|hmm+|mhm+|uh-?huh|mm-?hmm|ah|oh|oof|wow|exactly|sure|true)$/i;
 const FILLER = /^(u+m+|u+h+|e+r+|a+h+|h+m+|m+h+m+|erm|huh)$/i;
 const STUTTER_REPEAT = new Set(['a', 'an', 'the', 'and', 'to', 'i', 'of', 'or', 'but', 'so', 'it', 'you', 'we', 'they', 'that']);
@@ -73,8 +73,11 @@ export function isFiller(text) {
 }
 
 function stutterFragment(text, next) {
-  const m = String(text || '').trim().match(/^([A-Za-z]+)-/);
-  if (!m || String(text).includes('-', m[1].length + 1)) return false;
+  const raw = String(text || '').trim();
+  // A hyphen inside a word, "co-founder", is spelling. Only a trailing fragment can be a stutter.
+  if (/[A-Za-z]-[A-Za-z]/.test(raw)) return false;
+  const m = raw.match(/^([A-Za-z]+)-/);
+  if (!m) return false;
   const stem = m[1].toLowerCase();
   if (stem.length <= 2) return true;
   const nxt = bare(next?.text || '');
@@ -96,8 +99,9 @@ export function cleanCaptionWords(words) {
     if (isFiller(w.text) || stutterFragment(w.text, next)) continue;
     const prev = kept.at(-1);
     const before = kept.at(-2);
-    // "and the and the" is one stuttered restart.
-    if (before && prev && next && bare(before.text) === bare(w.text) && bare(prev.text) === bare(next.text)
+    // "and the and the" is one stuttered restart. Four copies of "building," are emphasis.
+    if (before && prev && next && bare(before.text) !== bare(prev.text)
+      && bare(before.text) === bare(w.text) && bare(prev.text) === bare(next.text)
       && w.start - prev.end < 0.55) {
       i += 1;
       continue;
@@ -178,10 +182,13 @@ export function refineClipWindow(words, clip) {
   }
   let end = last ? last.end + 0.12 : planEnd;
   const nextWord = last ? words.find((w) => w.start >= last.end - 0.005 && w !== last) : null;
-  // Never run into the next word, even when it starts a few dozen milliseconds later.
-  if (nextWord) end = Math.min(end, nextWord.start - 0.012);
+  const nextSpeaker = last ? words.find((w) => w.speaker !== last.speaker && w.start >= last.end - 0.005) : null;
+  // Keep at least 120 ms after the last word, and never cut the word itself.
+  // Stop before the next speaker, and before the next sentence if it starts sooner.
+  if (nextSpeaker) end = Math.min(end, Math.max(last.end, nextSpeaker.start - 0.02));
+  if (nextWord && nextWord.start < end) end = Math.max(last.end, Math.min(end, nextWord.start - 0.008));
   if (last) end = Math.max(end, last.end);
-  end = r3(Math.min(end, last ? last.end + 0.2 : end));
+  end = r3(end);
   ranges[ranges.length - 1][1] = end;
   const cleaned = ranges
     .map(([a, b], i) => [r3(i === 0 ? start : a), r3(i === ranges.length - 1 ? end : b)])
@@ -260,6 +267,25 @@ export function phraseCaptions(words, { captionsStyle = 'word', maxWords = 10 } 
       groups.splice(i, 1, group.slice(0, cut), group.slice(cut));
     }
   }
+  // Don't leave a caption event on an article, preposition, or conjunction
+  // when that word can start the next event and both still fit.
+  const freeSlot = (idx) => {
+    if (idx >= groups.length) return false;
+    if (groups[idx].length < maxWords) return true;
+    if (idx + 1 >= groups.length) return false;
+    if (groups[idx][0].speaker !== groups[idx + 1][0].speaker) return false;
+    if (!freeSlot(idx + 1)) return false;
+    groups[idx + 1].unshift(groups[idx].pop());
+    return groups[idx].length < maxWords;
+  };
+  for (let i = 0; i < groups.length - 1; i++) {
+    while (groups[i].length && WEAK_END.has(bare(groups[i].at(-1).text))
+      && groups[i][0].speaker === groups[i + 1][0].speaker
+      && freeSlot(i + 1)) {
+      groups[i + 1].unshift(groups[i].pop());
+    }
+  }
+  for (let i = groups.length - 1; i >= 0; i--) if (!groups[i].length) groups.splice(i, 1);
   return groups.map((group, i) => {
     const lines = layoutLines(group).map((line) => applyCaptionCase(line, captionsStyle));
     const start = r3(Math.max(0, group[0].start - 0.04));
@@ -270,13 +296,15 @@ export function phraseCaptions(words, { captionsStyle = 'word', maxWords = 10 } 
 }
 
 export function classifyShot(faces) {
-  const fs = (faces || []).filter((f) => (f.w || 0) >= 0.04 && (f.h || 0) >= 0.05 && (f.cx || 0) >= 0.06 && (f.cx || 0) <= 0.94 && (f.score == null || f.score >= 0.55));
+  const fs = (faces || []).filter((f) => (f.w || 0) >= 0.03 && (f.w || 0) <= 0.42 && (f.h || 0) >= 0.05 && (f.h || 0) <= 0.85 && (f.cx || 0) >= 0.06 && (f.cx || 0) <= 0.94 && (f.score == null || f.score >= 0.55));
   const sorted = [...fs].sort((a, b) => a.cx - b.cx);
   if (sorted.length >= 2 && sorted[sorted.length - 1].cx - sorted[0].cx >= 0.22) {
     return { kind: 'wide', faces: [sorted[0], sorted[sorted.length - 1]], cx: (sorted[0].cx + sorted[sorted.length - 1].cx) / 2 };
   }
   if (sorted.length >= 1) {
     const f = sorted.reduce((a, b) => ((a.w * a.h) >= (b.w * b.h) ? a : b));
+    // A box in the middle of a two-shot is the gap between the chairs, not a close-up.
+    if (Math.abs(f.cx - 0.5) < 0.08) return { kind: 'unknown', faces: [], cx: 0.5 };
     return { kind: f.cx < 0.5 ? 'single-left' : 'single-right', faces: [f], cx: f.cx, top: f.top, chin: f.chin };
   }
   return { kind: 'unknown', faces: [], cx: 0.5 };
@@ -287,7 +315,9 @@ export function classifyShotTrack(samples) {
   const classified = (samples || []).map((s) => ({ ...s, shot: classifyShot(s.faces) }));
   for (const s of classified) votes[s.shot.kind] += 1;
   const ranked = Object.entries(votes).filter(([k]) => k !== 'unknown').sort((a, b) => b[1] - a[1]);
-  const kind = ranked[0] && ranked[0][1] > 0 ? ranked[0][0] : 'unknown';
+  const known = ranked.reduce((n, [, v]) => n + v, 0);
+  // A two-shot that the detector sometimes reads as one wide blob is still a wide shot.
+  const kind = votes.wide >= 2 && votes.wide >= known * 0.25 ? 'wide' : (ranked[0] && ranked[0][1] > 0 ? ranked[0][0] : 'unknown');
   const used = classified.filter((s) => s.shot.kind === kind);
   const cxVals = used.map((s) => s.shot.cx).filter((n) => Number.isFinite(n)).sort((a, b) => a - b);
   const mid = cxVals.length ? cxVals[Math.floor(cxVals.length / 2)] : 0.5;
@@ -322,13 +352,13 @@ export function mapSpeakerSides(shots, words, samples = []) {
       add(speakerAt(words, inside[i].t), dL > dR ? 'left' : 'right', 2);
     }
   }
-  // Singles only vote when the face is clearly on one side of a two-person frame.
-  // A centered close-up is not evidence that both people sit on the left.
+  // Close-ups vote by where the face sits. A mouth-motion vote on a wide shot is noisy,
+  // so a close-up that is even slightly off center counts, and it outweighs the wide vote.
   for (const shot of shots) {
-    if (shot.kind !== 'single-left' && shot.kind !== 'single-right') continue;
-    if (!Number.isFinite(shot.cx) || Math.abs(shot.cx - 0.5) < 0.12) continue;
+    if (shot.kind === 'wide' || !Number.isFinite(shot.cx)) continue;
+    if (Math.abs(shot.cx - 0.5) < 0.04) continue;
     const side = shot.cx < 0.5 ? 'left' : 'right';
-    add(speakerAt(words, (shot.start + shot.end) / 2), side, 1);
+    add(speakerAt(words, (shot.start + shot.end) / 2), side, 6);
   }
   const speakers = [...new Set(words.map((w) => w.speaker))];
   const sides = {};
@@ -342,6 +372,23 @@ export function mapSpeakerSides(shots, words, samples = []) {
       const score = (sp) => Math.abs((votes[sp]?.left || 0) - (votes[sp]?.right || 0));
       const weaker = score(a) <= score(b) ? a : b;
       sides[weaker] = sides[weaker] === 'left' ? 'right' : 'left';
+    }
+    // Wide-shot mouth votes can put both people on one side. Close-up position wins.
+    const close = {};
+    for (const shot of shots) {
+      if (shot.kind === 'wide' || !Number.isFinite(shot.cx) || Math.abs(shot.cx - 0.5) < 0.04) continue;
+      const sp = speakerAt(words, (shot.start + shot.end) / 2);
+      close[sp] ||= [];
+      close[sp].push(shot.cx);
+    }
+    for (const sp of speakers) {
+      const xs = (close[sp] || []).sort((a, b) => a - b);
+      if (!xs.length) continue;
+      const mid = xs[Math.floor(xs.length / 2)];
+      sides[sp] = mid < 0.5 ? 'left' : 'right';
+    }
+    if (speakers.length >= 2 && sides[speakers[0]] === sides[speakers[1]]) {
+      sides[speakers[1]] = sides[speakers[0]] === 'left' ? 'right' : 'left';
     }
     if (!sides[a] && !sides[b]) { sides[a] = 'left'; sides[b] = 'right'; }
     else if (!sides[a]) sides[a] = sides[b] === 'left' ? 'right' : 'left';
@@ -386,7 +433,7 @@ export function planCrops({ shots, samples, words, frameW, frameH, speakerSides 
       const step = 0.1;
       for (let t = shot.start; t < shot.end - 0.001; t = r3(t + step)) {
         const sample = nearestSample(inside, t) || nearestSample(samples, t);
-        const spoken = speakerAt(words, t + 0.05);
+        const spoken = speakerAt(words, t);
         const side = sides[spoken] || 'left';
         const face = faceForSide(sample?.faces, side);
         const cx = face ? face.cx : (side === 'right' ? 0.72 : 0.28);
@@ -464,17 +511,59 @@ export function hookY(lines, faceTopPx, chinPx = 0) {
 }
 
 export function chooseHookY(samples, lines) {
-  const block = 36 + Math.max(1, lines.length) * 78;
-  const top = 280;
+  return chooseHookLayout(samples, lines.join(' ')).y;
+}
+
+function hookBox(y, lineCount, fontSize, border, step) {
+  const top = y - border;
+  const bottom = y + Math.max(0, lineCount - 1) * step + fontSize + border;
+  return { top, bottom };
+}
+
+function faceHits(faces, box) {
+  return faces.filter((f) => {
+    const top = (f.top ?? 0.2) * 1920;
+    const chin = (f.chin ?? ((f.top ?? 0.2) + (f.h ?? 0.2))) * 1920;
+    return box.bottom > top + 4 && box.top < chin - 4;
+  }).length;
+}
+
+export function chooseHookLayout(samples, hook) {
   const faces = (samples || []).flatMap((s) => s.faces || []);
-  if (!faces.length) return top;
-  const clearsTop = faces.filter((f) => top + block + 16 <= (f.top ?? 0.2) * 1920).length;
-  // Prefer the top. One close-up is not enough to push the hook onto the torso.
-  if (clearsTop >= faces.length * 0.6) return top;
-  const chin = Math.max(...faces.map((f) => (f.chin ?? 0.55) * 1920));
-  const below = Math.round(chin + 28);
-  if (below + block < 1340) return below;
-  return top;
+  const normal = wrapHook(hook);
+  const two = wrapHookTwo(hook);
+  const candidates = [
+    { name: 'top', lines: normal.length ? normal : [''], y: 280, fontSize: 58, border: 18, step: 86 },
+    { name: 'small-top', lines: two.length ? two : [''], y: 168, fontSize: 40, border: 12, step: 62 },
+    { name: 'lower', lines: normal.length ? normal : [''], y: 1180, fontSize: 58, border: 18, step: 86 },
+  ];
+  let best = candidates[0];
+  let bestHits = Infinity;
+  for (const c of candidates) {
+    const box = hookBox(c.y, c.lines.length, c.fontSize, c.border, c.step);
+    // Captions sit near the bottom. Keep the lower hook above them.
+    if (c.name === 'lower' && box.bottom > 1360) continue;
+    const hits = faces.length ? faceHits(faces, box) : 0;
+    if (hits < bestHits || (hits === bestHits && c.name === 'top')) {
+      best = c;
+      bestHits = hits;
+    }
+  }
+  return { ...best, hits: bestHits, faces: faces.length };
+}
+
+function wrapHookTwo(hook) {
+  const text = String(hook || '').trim();
+  if (!text) return [];
+  const words = text.split(/\s+/);
+  if (words.length < 2) return [text];
+  let best = 1, score = Infinity;
+  for (let i = 1; i < words.length; i++) {
+    if (WEAK_END.has(bare(words[i - 1]))) continue;
+    const d = Math.abs(words.slice(0, i).join(' ').length - words.slice(i).join(' ').length);
+    if (d < score) { best = i; score = d; }
+  }
+  return [words.slice(0, best).join(' '), words.slice(best).join(' ')];
 }
 
 export function buildPodcastAss({ captions, hook, duration, hookYPos }) {
@@ -563,7 +652,7 @@ function toOutputTime(t, ranges) {
 function extractRange(src, start, end, fps, out) {
   // One decode of this span, at the source frame rate, with picture and sound on the same clock.
   // Input -ss seeks to the nearby keyframe and then decodes forward.
-  const frames = Math.max(1, Math.round((end - start) * fps));
+  const frames = Math.max(1, Math.ceil((end - start) * fps - 1e-6));
   const dur = (frames / fps).toFixed(4);
   run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-ss', start.toFixed(3), '-i', src, '-t', dur,
     '-vf', `fps=${fps},setpts=N/${fps}/TB,format=yuv420p`,
@@ -679,8 +768,9 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
       const duration = window.ranges.reduce((s, [a, b]) => s + (b - a), 0);
       const caps = phraseCaptions(clipWords.map((w) => ({ ...w, start: toOutputTime(w.start, window.ranges), end: toOutputTime(w.end, window.ranges) })), { captionsStyle })
         .filter((c) => (c.end - c.start) >= 0.3 || (c.start > 0.25 && c.end < duration - 0.25));
-      const hookLines = wrapHook(clip.hook);
-      const y = chooseHookY(samples, hookLines.length ? hookLines : ['']);
+      const hookLayout = chooseHookLayout(samples, clip.hook);
+      const hookLines = hookLayout.lines;
+      const y = hookLayout.y;
       const assPath = join(tmp, `${clip.id}.ass`);
       writeFileSync(assPath, buildPodcastAss({ captions: caps, hook: '', duration, hookYPos: y }));
       const txt = join(tmp, `${clip.id}-txt.mp4`);
@@ -689,7 +779,7 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
       const fontFile = join(FONTS, 'Montserrat-ExtraBold.ttf').replace(/\\/g, '/').replace(/:/g, '\\:');
       const hookFilters = hookLines.map((ln, k) => {
         const text = ln.replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\u2019").replace(/%/g, '\\%');
-        return `drawtext=fontfile=${fontFile}:text='${text}':fontsize=58:fontcolor=black:box=1:boxcolor=0xFFD84D:boxborderw=18:x=(w-text_w)/2:y=${y + k * 86}`;
+        return `drawtext=fontfile=${fontFile}:text='${text}':fontsize=${hookLayout.fontSize}:fontcolor=black:box=1:boxcolor=0xFFD84D:boxborderw=${hookLayout.border}:x=(w-text_w)/2:y=${y + k * hookLayout.step}`;
       });
       const vf = [`ass=${assFilter}:fontsdir=${fontsFilter}`, ...hookFilters].join(',');
       run('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', cut, '-vf', vf,
@@ -737,6 +827,8 @@ export async function runPodcast({ source, transcriptPath, planPath, outDir, cap
         lastWord: window.lastWord,
         hook: clip.hook || null,
         hookY: y,
+        hookLayout: hookLayout.name,
+        hookFontSize: hookLayout.fontSize,
         captionsStyle,
         speakerSides: sides,
         crop: cropPlan.decisions.map((d) => ({
